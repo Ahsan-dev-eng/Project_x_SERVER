@@ -1,7 +1,7 @@
 const express = require('express');
 const mongoose = require('mongoose');
 
-const { Medicine, Doctor, Appointment, Article, Review } = require('../models');
+const { Medicine, Doctor, Appointment, Article, Review, publicDoctorFilter } = require('../models');
 const { requireAdmin } = require('../middleware/auth');
 const { writeLimiter, reviewLimiter } = require('../middleware/rateLimiter');
 const {
@@ -197,7 +197,7 @@ router.post('/medicine_info', requireAdmin, writeLimiter, medicineCreateValidati
 /** GET /doctor_info/specializations - registered before /doctor_info/:id. */
 router.get('/doctor_info/specializations', async (req, res) => {
     try {
-        const specializations = await Doctor.distinct('specializations');
+        const specializations = await Doctor.distinct('specializations', publicDoctorFilter());
         console.log(`Fetched ${specializations.length} unique specializations`);
         return res.json(specializations);
     } catch (err) {
@@ -236,11 +236,11 @@ router.get('/doctor_info', paginationValidation, handleValidation, async (req, r
         else if (sort === 'rating-desc') sortOption.rating = -1;
 
         const skip = (Number(page) - 1) * Number(limit);
-        const doctors = await Doctor.find(query)
+        const doctors = await Doctor.find({ ...query, ...publicDoctorFilter() })
             .sort(sortOption)
             .skip(skip)
             .limit(Number(limit));
-        const total = await Doctor.countDocuments(query);
+        const total = await Doctor.countDocuments({ ...query, ...publicDoctorFilter() });
 
         return res.json({
             doctors,
@@ -262,7 +262,8 @@ router.get('/doctor_info/search', async (req, res) => {
             return res.status(400).json({ error: 'Search query is required' });
         }
         const doctors = await Doctor.find({
-            name: { $regex: q, $options: 'i' }
+            name: { $regex: q, $options: 'i' },
+            ...publicDoctorFilter(),
         });
         console.log(`Search results for "${q}":`, doctors.length);
         return res.json(doctors);
@@ -278,7 +279,10 @@ router.get('/doctor_info/:id', async (req, res) => {
         if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
             return res.status(400).json({ error: 'Invalid doctor ID' });
         }
-        const doctor = await Doctor.findById(req.params.id);
+        const doctor = await Doctor.findOne({
+            _id: req.params.id,
+            ...publicDoctorFilter(),
+        });
         if (!doctor) {
             return res.status(404).json({ error: 'Doctor not found' });
         }
@@ -361,7 +365,10 @@ const getDoctorAvailability = async (req, res) => {
         if (!mongoose.Types.ObjectId.isValid(doctorId)) {
             return res.status(400).json({ error: 'Invalid doctor ID' });
         }
-        const doctor = await Doctor.findById(doctorId);
+        const doctor = await Doctor.findOne({
+            _id: doctorId,
+            ...publicDoctorFilter(),
+        });
         if (!doctor) {
             return res.status(404).json({ error: 'Doctor not found' });
         }

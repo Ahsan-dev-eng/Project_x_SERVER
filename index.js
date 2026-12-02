@@ -9,12 +9,15 @@ dotenv.config({ path: '.env.local' });
 dotenv.config();
 
 const { getJwtSecret, initializeFirebaseAdmin } = require('./middleware/firebase');
+const { validateSupabaseStorageConfig } = require('./services/supabaseClient');
 
 const authRoutes = require('./routes/auth');
 const catalogRoutes = require('./routes/catalog');
 const appointmentsRoutes = require('./routes/appointments');
 const commerceRoutes = require('./routes/commerce');
 const assistantRoutes = require('./routes/assistant');
+const healthRecordsRoutes = require('./routes/healthRecords');
+const doctorRoutes = require('./routes/doctors');
 
 const app = express();
 const port = process.env.PORT || 3001;
@@ -57,9 +60,11 @@ app.use(helmet({
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 
-// Log requests
+// Log requests (suppressed during the test suites to keep the output readable)
 app.use((req, res, next) => {
-    console.log(`Request: ${req.method} ${req.originalUrl}`);
+    if (process.env.NODE_ENV !== 'test') {
+        console.log(`Request: ${req.method} ${req.originalUrl}`);
+    }
     next();
 });
 
@@ -104,6 +109,11 @@ if (!process.env.API_KEY) {
     process.exit(1);
 }
 
+// Supabase Storage (medical documents). A missing or invalid configuration is
+// reported loudly at startup but does not stop the server - the document
+// endpoints fail closed with a 503 and a clear message.
+validateSupabaseStorageConfig();
+
 // ---------------------------------------------------------------------------
 // Routes
 // ---------------------------------------------------------------------------
@@ -112,6 +122,8 @@ app.use(catalogRoutes);
 app.use(appointmentsRoutes);
 app.use(commerceRoutes);
 app.use(assistantRoutes);
+app.use(healthRecordsRoutes);
+app.use(doctorRoutes);
 
 // ---------------------------------------------------------------------------
 // 404 - unmatched routes return clean JSON so `getApiErrorMessage()` works

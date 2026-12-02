@@ -1,4 +1,5 @@
 const { extractBearerToken, resolveAuthenticatedUser } = require('./firebase');
+const { Doctor } = require('../models');
 
 /**
  * Shared credential resolution for the protected route guards.
@@ -77,4 +78,51 @@ const requireOwnerOrAdmin = async (req, res, next) => {
     }
 };
 
-module.exports = { requireAuth, requireAdmin, requireOwnerOrAdmin };
+/**
+ * Requires a valid token AND the `Doctor` role.
+ *
+ * The role is read exclusively from the MongoDB `usersInfo` collection, exactly
+ * like `requireAdmin` does - a client supplied flag is never trusted.
+ *
+ * On success it also resolves the linked `doctor_info` catalogue profile and
+ * attaches it as `req.doctorProfile`:
+ *   - `req.doctorProfile` is the catalogue document
+ *   - `req.doctorId`        is the catalogue document id (used for consent grants)
+ *   - `req.doctorUserId`    is the authenticated `usersInfo` id (used for consent grants)
+ *
+ * A Doctor account that is not linked to a catalogue profile, or whose profile
+ * has not been approved by an administrator, is rejected with 403. Catalogue
+ * profiles without an authenticated account remain valid and keep showing up in
+ * the public doctor listing.
+ */
+const requireDoctor = async (req, res, next) => {
+    try {
+        const resolved = await resolveRequestUser(req);
+        if (!resolved) {
+            return res.status(401).json({ error: 'Authorization token required' });
+        }
+        if (resolved.user.role !== 'Doctor') {
+            return res.status(403).json({ error: 'Unauthorized: Doctor access required' });
+        }
+
+        const profile = await Doctor.findOne({ userId: resolved.user._id });
+        if (!profile) {
+            return res.status(403).json({ error: 'Doctor account is not linked to a doctor profile' });
+        }
+        if (profile.verificationStatus !== 'approved') {
+            return res.status(403).json({ error: 'Doctor account is not approved' });
+        }
+
+        req.user = resolved.user;
+        req.auth = { source: resolved.source, claims: resolved.claims };
+        req.doctorProfile = profile;
+        req.doctorId = profile._id;
+        req.doctorUserId = resolved.user._id;
+        return next();
+    } catch (err) {
+        console.error('Error verifying doctor:', err.name, err.message);
+        return res.status(401).json({ error: 'Invalid or expired token' });
+    }
+};
+
+module.exports = { requireAuth, requireAdmin, requireOwnerOrAdmin, requireDoctor };

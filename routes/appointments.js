@@ -1,7 +1,7 @@
 const express = require('express');
 const mongoose = require('mongoose');
 
-const { Appointment, Doctor } = require('../models');
+const { Appointment, Doctor, publicDoctorFilter } = require('../models');
 const { requireAuth, requireAdmin, requireOwnerOrAdmin } = require('../middleware/auth');
 const { bookingLimiter, writeLimiter } = require('../middleware/rateLimiter');
 const {
@@ -23,7 +23,10 @@ router.post('/appointments', requireAuth, bookingLimiter, appointmentCreateValid
             return res.status(403).json({ error: 'Unauthorized to book for this email' });
         }
 
-        const doctor = await Doctor.findById(doctorId);
+        const doctor = await Doctor.findOne({
+            _id: doctorId,
+            ...publicDoctorFilter(),
+        });
         if (!doctor) {
             return res.status(404).json({ error: 'Doctor not found' });
         }
