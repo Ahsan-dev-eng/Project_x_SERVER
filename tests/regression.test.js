@@ -1,5 +1,8 @@
+jest.mock('stripe', () => require('./mocks/stripe'));
+
 const app = require('../index');
-const { User, Doctor } = require('../models');
+const Stripe = require('stripe');
+const { User, Doctor, Medicine } = require('../models');
 const { createPatient, createAdmin, anon, asUser } = require('./helpers');
 
 /**
@@ -129,8 +132,17 @@ describe('Regression - existing routes', () => {
     test('the cart and order routes still work for their owner', async () => {
         const { user, token } = await createPatient();
 
+        // MediMart 2.0 (Phase 5): the order is built from the AUTHENTICATED
+        // customer's cart and every price comes from the catalogue, so the
+        // medicine has to exist with a verified stock quantity.
+        const medicine = await Medicine.create({
+            medicine_name: 'Paracetamol',
+            price: 10,
+            onHand: 10,
+        });
+
         const cartResponse = await asUser(app, token).post('/cart').send({
-            productId: 'p1', medicineName: 'Paracetamol', price: 10,
+            productId: medicine._id.toString(), medicineName: 'Paracetamol', price: 10,
         });
         expect(cartResponse.status).toBe(200);
 
@@ -142,25 +154,69 @@ describe('Regression - existing routes', () => {
             name: user.name,
             phoneNumber: '+15550104242',
             address: '1 Example Street',
-            items: [{ productId: 'p1', medicineName: 'Paracetamol', quantity: 1, price: 10 }],
+            items: [{ productId: medicine._id.toString(), medicineName: 'Paracetamol', quantity: 1, price: 10 }],
             total_price: 10,
         });
-        expect(orderResponse.status).toBe(200);
+        expect(orderResponse.status).toBe(201);
+        expect(orderResponse.body.paymentMethod).toBe('cod');
+        expect(orderResponse.body.totalAmountCents).toBe(1000);
     });
 
     test('the appointment routes still work for their owner', async () => {
         const { user, token } = await createPatient();
+        // Phase 5: a booking always goes through Stripe, so the doctor has to
+        // be APPROVED and needs a weekly schedule. The Stripe SDK is mocked,
+        // so no test ever reaches the Stripe network.
         const doctor = await Doctor.create({
             name: 'Dr Booking', consultation_fee: 100,
+            verificationStatus: 'approved',
+            verifiedAt: new Date(),
+            timeZone: 'UTC',
+            weeklyWorkingHours: [
+                { day: 'Monday', start: '09:00', end: '17:00' },
+                { day: 'Tuesday', start: '09:00', end: '17:00' },
+                { day: 'Wednesday', start: '09:00', end: '17:00' },
+                { day: 'Thursday', start: '09:00', end: '17:00' },
+                { day: 'Friday', start: '09:00', end: '17:00' },
+                { day: 'Saturday', start: '09:00', end: '17:00' },
+                { day: 'Sunday', start: '09:00', end: '17:00' },
+            ],
         });
+
+        const originalEnv = { ...process.env };
+        process.env.STRIPE_SECRET_KEY = 'sk_test_regression_dummy_key';
+        process.env.STRIPE_WEBHOOK_SECRET = 'whsec_test_regression_dummy_secret';
+        process.env.STRIPE_SUCCESS_URL = 'https://app.test/appointments/success';
+        process.env.STRIPE_CANCEL_URL = 'https://app.test/appointments/cancel';
+        require('../services/stripeClient').resetStripeClient();
+        Stripe.reset();
+        Stripe.__sessions.create.mockImplementation(async (params) => ({
+            id: 'cs_test_regression_session',
+            url: 'https://checkout.stripe.com/c/pay/cs_test_regression_session',
+            payment_intent: 'pi_test_regression',
+            payment_status: 'paid',
+            status: 'complete',
+            amount_total: 10000,
+            currency: 'usd',
+            metadata: params.metadata,
+        }));
 
         const createResponse = await asUser(app, token).post('/appointments').send({
             doctorId: doctor._id.toString(),
             userEmail: user.email,
             date: '2026-12-08',
             time: '10:00',
+            idempotencyKey: 'regression-booking-0001',
         });
-        expect(createResponse.status).toBe(200);
+
+        process.env = { ...originalEnv };
+        require('../services/stripeClient').resetStripeClient();
+
+        expect(createResponse.status).toBe(201);
+        // The booking is a RESERVED appointment with a PENDING payment. It is
+        // only confirmed by a verified Stripe webhook.
+        expect(createResponse.body.appointmentStatus).toBe('Reserved');
+        expect(createResponse.body.paymentStatus).toBe('pending');
 
         const listResponse = await asUser(app, token).get(`/appointments/${user.email}`);
         expect(listResponse.status).toBe(200);

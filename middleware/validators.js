@@ -1,7 +1,11 @@
 const { body, param, query, validationResult } = require('express-validator');
 const mongoose = require('mongoose');
 
-const { DOCTOR_APPLICATION_STATUSES } = require('../models');
+const {
+    DOCTOR_APPLICATION_STATUSES,
+    APPOINTMENT_STATUSES,
+    CONSENT_SCOPES,
+} = require('../models');
 
 /**
  * Strict ObjectId check.
@@ -84,6 +88,119 @@ const orderStatusValidation = [
     body('status').isIn(['Pending', 'Shipped', 'Paid']).withMessage('Invalid status'),
 ];
 
+// ---------------------------------------------------------------------------
+// MediMart 2.0 - Phase 5 medicine orders
+// ---------------------------------------------------------------------------
+
+/**
+ * The delivery details of a medicine order.
+ *
+ * The `email` is validated so the existing contract keeps working, but it is
+ * NEVER used as the owner of the order: the owner is always the authenticated
+ * account.
+ */
+const orderDeliveryValidation = [
+    emailField(),
+    body('name').isString().trim().notEmpty().withMessage('Name is required').isLength({ max: 120 }),
+    body('phoneNumber').isString().trim().notEmpty().withMessage('Phone number is required').isLength({ max: 40 }),
+    body('address').isString().trim().notEmpty().withMessage('Address is required').isLength({ max: 400 }),
+];
+
+/**
+ * The payment method of a medicine order.
+ *
+ * Only Cash on Delivery is implemented in this phase. `stripe` is ACCEPTED
+ * here on purpose, so the route can answer with a clear "not available yet"
+ * message instead of a confusing validation error.
+ */
+const orderPaymentMethodValidation = [
+    body('paymentMethod')
+        .optional()
+        .isString()
+        .trim()
+        .notEmpty()
+        .withMessage('Payment method is required')
+        .isLength({ max: 20 })
+        .isIn(['cod', 'stripe'])
+        .withMessage('Unsupported payment method'),
+];
+
+/**
+ * The idempotency key of a checkout attempt.
+ *
+ * It is scoped to the authenticated customer, so one customer's key can never
+ * collide with another customer's order.
+ */
+const idempotencyKeyValidation = [
+    body('idempotencyKey')
+        .optional()
+        .isString()
+        .trim()
+        .isLength({ min: 8, max: 200 })
+        .withMessage('The idempotency key must be between 8 and 200 characters'),
+];
+
+/**
+ * The legacy client payload of a checkout.
+ *
+ * The `items` and the `total_price` are accepted so the existing frontend
+ * build keeps working, but they are NEVER authoritative: the order is always
+ * built from the authenticated customer's cart and the server side prices.
+ */
+const legacyOrderItemsValidation = [
+    body('items')
+        .optional()
+        .isArray({ max: 50 })
+        .withMessage('An order may contain at most 50 items'),
+    body('total_price')
+        .optional()
+        .isFloat({ min: 0 })
+        .withMessage('Total price must be a non-negative number'),
+];
+
+/**
+ * The complete Place Order validation.
+ */
+const orderPlaceValidation = [
+    ...orderDeliveryValidation,
+    ...orderPaymentMethodValidation,
+    ...idempotencyKeyValidation,
+    ...legacyOrderItemsValidation,
+];
+
+/**
+ * The fulfillment update of an order.
+ *
+ * The canonical `fulfillmentStatus` is preferred. The legacy `status` is
+ * still accepted for the existing admin workflow, but `Paid` is refused for a
+ * canonical order: a payment is recorded through the dedicated COD action.
+ */
+const orderFulfillmentValidation = [
+    param('id').custom(isValidObjectId).withMessage('Invalid order ID'),
+    body('fulfillmentStatus')
+        .optional()
+        .isIn(['pending', 'confirmed', 'shipped', 'delivered', 'cancelled'])
+        .withMessage('Invalid fulfillment status'),
+    body('status')
+        .optional()
+        .isIn(['Pending', 'Shipped', 'Paid'])
+        .withMessage('Invalid status'),
+];
+
+/**
+ * The COD mark-paid action.
+ */
+const codPaymentValidation = [
+    param('id').custom(isValidObjectId).withMessage('Invalid order ID'),
+];
+
+/**
+ * The manual cart cleanup recovery.
+ */
+const cleanupRecoveryValidation = [
+    param('id').custom(isValidObjectId).withMessage('Invalid order ID'),
+];
+
 const orderIdParamValidation = [
     param('id').custom(isValidObjectId).withMessage('Invalid order ID'),
 ];
@@ -93,11 +210,29 @@ const orderEmailParamValidation = [
 ];
 
 
+/**
+ * The appointment booking validation.
+ *
+ * The `date` is the doctor's LOCAL calendar date ("YYYY-MM-DD"). It is NOT
+ * converted into a `Date`, because a local date is a calendar date and not
+ * an instant - interpreting it as UTC midnight is exactly the mistake the
+ * Phase 5 availability work fixes.
+ *
+ * The idempotency key is validated in the controller (it may also arrive in
+ * the `Idempotency-Key` header), so it is deliberately NOT required here.
+ */
 const appointmentCreateValidation = [
     body('doctorId').custom(isValidObjectId).withMessage('Invalid doctor ID'),
-    emailField('userEmail'),
-    body('date').isISO8601().withMessage('A valid date is required').toDate(),
-    body('time').isString().trim().matches(/^\d{2}:\d{2}$/).withMessage('Time must be in HH:mm format'),
+    body('userEmail').optional().customSanitizer(sanitizeEmail).isEmail()
+        .withMessage('A valid email is required'),
+    body('date').optional().isString().trim().matches(/^\d{4}-\d{2}-\d{2}$/)
+        .withMessage('The date must be a YYYY-MM-DD local date'),
+    body('localDate').optional().isString().trim().matches(/^\d{4}-\d{2}-\d{2}$/)
+        .withMessage('The local date must be a YYYY-MM-DD local date'),
+    body('time').isString().trim().matches(/^\d{2}:\d{2}$/)
+        .withMessage('Time must be in HH:mm format'),
+    body('idempotencyKey').optional().isString().trim().notEmpty()
+        .withMessage('The idempotency key must not be empty'),
 ];
 
 const appointmentUpdateValidation = [
@@ -108,6 +243,33 @@ const appointmentUpdateValidation = [
 
 const appointmentIdParamValidation = [
     param('id').custom(isValidObjectId).withMessage('Invalid appointment ID'),
+];
+
+/**
+ * The doctor availability configuration validation.
+ *
+ * The consultation fee, the role and the verification status are NOT part of
+ * this payload - they are rejected by the controller, not silently ignored.
+ */
+const doctorAvailabilityValidation = [
+    body('timeZone').optional().isString().trim().notEmpty()
+        .withMessage('The time zone must be a non-empty string'),
+    body('weeklyWorkingHours').optional().isArray()
+        .withMessage('weeklyWorkingHours must be an array of working-hour intervals'),
+    body('weeklyWorkingHours.*.day').optional().isString().trim().notEmpty()
+        .withMessage('Every working-hour interval needs a weekday'),
+    body('weeklyWorkingHours.*.start').optional().isString().trim()
+        .matches(/^([01]\d|2[0-3]):[0-5]\d$/)
+        .withMessage('Every working-hour start must be in HH:mm format'),
+    body('weeklyWorkingHours.*.end').optional().isString().trim()
+        .matches(/^([01]\d|2[0-3]):[0-5]\d$/)
+        .withMessage('Every working-hour end must be in HH:mm format'),
+    body('slotDurationMinutes').optional().isInt({ min: 1, max: 480 })
+        .withMessage('The slot duration must be a whole number of minutes')
+        .toInt(),
+    body('dailyCapacity').optional().isInt({ min: 1, max: 20 })
+        .withMessage('The daily capacity must be between 1 and 20')
+        .toInt(),
 ];
 
 const doctorIdParamValidation = [
@@ -193,10 +355,15 @@ const chatValidation = [
 // Module 2: patient health records
 // ---------------------------------------------------------------------------
 
-/** The six record categories a patient can share with a doctor. */
-const HEALTH_RECORD_SCOPES = [
-    'profile', 'history', 'allergies', 'documents', 'prescriptions', 'consultations',
-];
+/**
+ * The six record categories a patient can share with a doctor.
+ *
+ * This is the CONSENT scope list of the models module - the SAME array the
+ * consent middleware and the patient grant endpoint use. The list is therefore
+ * guaranteed to match the scopes that are actually enforceable, and the two
+ * copies can never drift apart.
+ */
+const HEALTH_RECORD_SCOPES = CONSENT_SCOPES;
 
 const BLOOD_GROUP_VALUES = ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'];
 const GENDER_VALUES = ['Female', 'Male', 'Non-binary', 'Prefer not to say', ''];
@@ -359,6 +526,91 @@ const recordScopeQueryValidation = [
         .withMessage(`scope must be one of: ${HEALTH_RECORD_SCOPES.join(', ')}`),
 ];
 
+// ---------------------------------------------------------------------------
+// Doctor dashboard - appointment listing
+// ---------------------------------------------------------------------------
+
+/**
+ * The sort orders the doctor appointment list accepts.
+ *
+ * The list is always sorted by the appointment date; the direction is the only
+ * thing the client may choose. `_id` is the tie-breaker so the pagination is
+ * stable when two appointments share a date and time.
+ */
+const DOCTOR_APPOINTMENT_SORTS = ['date_asc', 'date_desc'];
+
+/**
+ * Validates the `status` filter of the doctor appointment list.
+ *
+ * The check is case insensitive so `?status=paid` is accepted, but ONLY the
+ * statuses the application actually writes are allowed through.
+ *
+ * NOTE: the value is deliberately NOT sanitised here. Express 5 exposes
+ * `req.query` through a GETTER, so every access re-parses the query string
+ * and a value written by a validator is never persisted. The canonical
+ * status is therefore resolved by the controller, which reads the raw value.
+ */
+const doctorAppointmentStatusValidation = query('status').optional({ values: 'falsy' })
+    .isString().withMessage('status must be a string')
+    .bail()
+    .custom((value) => APPOINTMENT_STATUSES
+        .some((status) => status.toLowerCase() === value.trim().toLowerCase()))
+    .withMessage(`status must be one of: ${APPOINTMENT_STATUSES.join(', ')}`);
+
+/**
+ * An optional `YYYY-MM-DD` query parameter.
+ *
+ * The calendar date is checked with a ROUND TRIP: the JavaScript parser
+ * silently rolls an impossible date over (`2026-02-30` becomes the 2nd of
+ * March), so the parsed date has to match the input string exactly.
+ */
+const queryDateField = (field, label) => query(field)
+    .optional({ values: 'falsy' })
+    .isString().withMessage(`${label} must be a YYYY-MM-DD date`)
+    .bail()
+    .matches(ISO_DATE_PATTERN).withMessage(`${label} must be a YYYY-MM-DD date`)
+    .custom((value) => {
+        const parsed = new Date(`${value}T00:00:00.000Z`);
+        if (Number.isNaN(parsed.getTime())) return false;
+        return parsed.toISOString().slice(0, 10) === value;
+    })
+    .withMessage(`${label} is not a real calendar date`);
+
+/**
+ * GET /doctor/appointments - the query contract of the doctor appointment
+ * list.
+ *
+ * `page` and `limit` reuse the shared pagination rules (the limit is capped
+ * at 100, so the result set is always bounded).
+ */
+const doctorAppointmentListValidation = [
+    ...paginationValidation,
+    doctorAppointmentStatusValidation,
+    queryDateField('startDate', 'startDate'),
+    queryDateField('endDate', 'endDate'),
+    query('sort').optional({ values: 'falsy' })
+        .isIn(DOCTOR_APPOINTMENT_SORTS)
+        .withMessage(`sort must be one of: ${DOCTOR_APPOINTMENT_SORTS.join(', ')}`),
+];
+
+/**
+ * Rejects a range whose start lies after its end.
+ *
+ * An inverted range would silently match nothing, which reads like "the
+ * doctor has no appointments" - a misleading answer. It is reported as a
+ * clear 400 instead.
+ */
+const doctorAppointmentRangeValidation = (req, res, next) => {
+    const { startDate, endDate } = req.query;
+    if (startDate && endDate && startDate > endDate) {
+        return res.status(400).json({
+            error: 'startDate must not be after endDate',
+            errors: [{ field: 'startDate', message: 'startDate must not be after endDate' }],
+        });
+    }
+    return next();
+};
+
 /** Admin doctor onboarding. */
 const doctorAccountCreateValidation = [
     body('email').customSanitizer(sanitizeEmail).isEmail()
@@ -447,10 +699,16 @@ module.exports = {
     orderCreateValidation,
     orderStatusValidation,
     orderIdParamValidation,
+    // MediMart 2.0 - Phase 5 medicine orders
+    orderPlaceValidation,
+    orderFulfillmentValidation,
+    codPaymentValidation,
+    cleanupRecoveryValidation,
     orderEmailParamValidation,
     appointmentCreateValidation,
     appointmentUpdateValidation,
     appointmentIdParamValidation,
+    doctorAvailabilityValidation,
     doctorIdParamValidation,
     doctorUpdateValidation,
     medicineCreateValidation,
@@ -482,4 +740,6 @@ module.exports = {
     doctorVerificationValidation,
     doctorApplicationValidation,
     doctorCredentialIndexValidation,
+    doctorAppointmentListValidation,
+    doctorAppointmentRangeValidation,
 };

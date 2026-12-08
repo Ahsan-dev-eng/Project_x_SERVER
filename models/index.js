@@ -1,4 +1,79 @@
 const mongoose = require('mongoose');
+const crypto = require('crypto');
+
+// ---------------------------------------------------------------------------
+// Shared validation helpers (MediMart 2.0 - Phase 5)
+// ---------------------------------------------------------------------------
+
+/**
+ * True when the value is a WHOLE, non-negative number.
+ *
+ * Every stock, capacity and money quantity in Phase 5 is an integer count, so
+ * a fractional value is always a bug and is rejected rather than rounded.
+ *
+ * @param {*} value
+ * @returns {boolean}
+ */
+const isNonNegativeInteger = (value) => (
+    typeof value === 'number' && Number.isInteger(value) && value >= 0
+);
+
+/**
+ * True when the value is a WHOLE number greater than zero.
+ *
+ * @param {*} value
+ * @returns {boolean}
+ */
+const isPositiveInteger = (value) => (
+    typeof value === 'number' && Number.isInteger(value) && value > 0
+);
+
+/**
+ * True when the value is a canonical IANA time zone identifier.
+ *
+ * `Intl.DateTimeFormat` throws a `RangeError` for an unknown identifier, so
+ * the check is performed by trying to build a formatter with the candidate
+ * zone. An empty value is rejected here; a profile that has no time zone yet
+ * stores `null` instead (the validator allows `null` explicitly).
+ *
+ * @param {*} value
+ * @returns {boolean}
+ */
+const isValidTimeZone = (value) => {
+    if (typeof value !== 'string' || !value.trim()) return false;
+    try {
+        // Building the formatter is the check: it throws a RangeError for an
+        // identifier the runtime does not know.
+        new Intl.DateTimeFormat('en-US', { timeZone: value.trim() });
+        return true;
+    } catch (err) {
+        return false;
+    }
+};
+
+/** A 24-hour "HH:mm" clock time. */
+const CLOCK_TIME_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+/**
+ * True for a valid 24-hour "HH:mm" clock time.
+ *
+ * @param {*} value
+ * @returns {boolean}
+ */
+const isClockTime = (value) => (
+    typeof value === 'string' && CLOCK_TIME_PATTERN.test(value.trim())
+);
+
+/**
+ * Generates a stable identifier for a cart line.
+ *
+ * The identifier is replaced with a NEW one whenever the identity of the line
+ * changes (its medicine or its quantity), so a purchase snapshot taken before
+ * the change can never delete the modified line.
+ *
+ * @returns {string}
+ */
+const newCartLineId = () => crypto.randomUUID();
 
 const userSchema = new mongoose.Schema({
     email: { type: String, required: true, unique: true, lowercase: true, trim: true },
@@ -16,6 +91,37 @@ const userSchema = new mongoose.Schema({
     firebaseUid: { type: String, default: null },
 });
 
+/**
+ * The per-item INVENTORY RESERVATION snapshot of an order.
+ *
+ * The snapshot is the authoritative record of WHAT was reserved. Every release
+ * or consumption uses the quantity recorded here - never an aggregate - so one
+ * order can never release another order's reservation.
+ */
+const reservedItemSchema = new mongoose.Schema({
+    productId: { type: String, required: true },
+    quantity: {
+        type: Number,
+        required: true,
+        min: 1,
+        validate: {
+            validator: (value) => value === undefined || isPositiveInteger(value),
+            message: 'reserved item quantity must be a whole number greater than zero',
+        },
+    },
+    // The authoritative unit price in integer cents (USD) at the time of the
+    // reservation. It is a snapshot - the catalogue price may change later.
+    unitPriceCents: {
+        type: Number,
+        required: true,
+        min: 0,
+        validate: {
+            validator: (value) => value === undefined || isNonNegativeInteger(value),
+            message: 'reserved item unitPriceCents must be a whole, non-negative number',
+        },
+    },
+}, { _id: false });
+
 const orderSchema = new mongoose.Schema({
     email: { type: String, required: true },
     name: { type: String, required: true },
@@ -30,6 +136,183 @@ const orderSchema = new mongoose.Schema({
     total_price: { type: Number, required: true, min: 0 },
     status: { type: String, default: 'Pending' },
     order_date: { type: Date, default: Date.now },
+
+    // --- Phase 5: payment, fulfillment and reservation lifecycle -----------
+    // The payment method of a NEW order. It stays `null` on legacy orders
+    // because their method was never recorded.
+    paymentMethod: { type: String, enum: ['stripe', 'cod'], default: null },
+    // The canonical PAYMENT state of an order. It is deliberately separate
+    // from the fulfillment state below.
+    //
+    // A legacy order that carries `status: 'Paid'` is NOT a verified payment:
+    // only a verified Stripe transition or the authorised COD action may write
+    // `paid`. The legacy `status` field is preserved untouched.
+    paymentStatus: {
+        type: String,
+        enum: ['pending', 'paid', 'failed', 'refunded', 'refund_pending'],
+        default: 'pending',
+    },
+    // The canonical FULFILLMENT state of an order. It never carries payment
+    // information and it is never changed by a payment event.
+    fulfillmentStatus: {
+        type: String,
+        enum: ['pending', 'confirmed', 'shipped', 'delivered', 'cancelled'],
+        default: 'pending',
+    },
+    // Every new payment is settled in US dollars.
+    currency: { type: String, default: 'usd', trim: true, lowercase: true },
+    // The authoritative total in integer cents. It is NEVER derived from the
+    // legacy `total_price` field, so a historical amount is never rewritten
+    // and never silently converted.
+    totalAmountCents: {
+        type: Number,
+        default: null,
+        min: 0,
+        validate: {
+            validator: (value) => value === null || value === undefined || isNonNegativeInteger(value),
+            message: 'totalAmountCents must be a whole, non-negative number or null',
+        },
+    },
+    // The authenticated customer. It is always derived from the verified token
+    // and never from the request body.
+    customerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    // The client supplied idempotency key of a checkout attempt. It is scoped
+    // to `customerId`. The field is ABSENT (not null) until it is known, so a
+    // partial unique index never treats two unknown values as duplicates.
+    idempotencyKey: { type: String, default: undefined },
+    // The canonical fingerprint of the checkout request. The same key with a
+    // different fingerprint is a conflict, not a retry.
+    payloadFingerprint: { type: String, default: undefined },
+    // The Stripe references. They are ABSENT (not null) until they are known.
+    stripeSessionId: { type: String, default: undefined },
+    stripePaymentIntentId: { type: String, default: undefined },
+    // The hosted Checkout URL the customer is redirected to. It is created by
+    // Stripe and returned to the customer; it never carries a secret.
+    stripeCheckoutUrl: { type: String, default: undefined },
+    // --- Phase 3B: Checkout Session recovery metadata ------------------------
+    // The EXACT Stripe Checkout Session creation request of this order. It is
+    // written BEFORE the Stripe call, so a session whose id could not be
+    // persisted can be recovered later by replaying the IDENTICAL request
+    // with the SAME idempotency key - Stripe then returns the ORIGINAL
+    // session instead of creating a second one.
+    stripeCheckoutRequest: { type: mongoose.Schema.Types.Mixed, default: undefined },
+    // The stable Stripe idempotency key of that request. It is derived from
+    // the order id and is never accepted from a client.
+    stripeSessionIdempotencyKey: { type: String, default: undefined },
+    // When the Checkout Session creation was first attempted. It bounds the
+    // Stripe idempotency retention window in which the recovery is safe.
+    stripeCheckoutCreatedAt: { type: Date, default: null },
+    // When the payment was VERIFIED. It is written by the webhook transition
+    // only and is never accepted from a client.
+    paymentVerifiedAt: { type: Date, default: null },
+    // The inventory reservation snapshot of this order.
+    reservedItems: { type: [reservedItemSchema], default: [] },
+    // When the reservation expires.
+    reservationExpiresAt: { type: Date, default: null },
+    // The cart lines this order purchased. The cart cleanup removes exactly
+    // these lines and nothing else.
+    purchasedLineIds: { type: [String], default: [] },
+    // The purchased cart lines WITH the medicine and quantity they stood for
+    // at the moment of the order. The cleanup removes a line only when its
+    // identity AND its contents still match this snapshot, so a line that was
+    // edited after the order was placed is preserved.
+    purchasedLineSnapshots: [{
+        lineId: { type: String, required: true },
+        productId: { type: String, required: true },
+        quantity: { type: Number, required: true, min: 1 },
+    }],
+
+    // --- Phase 5: inventory reservation lifecycle --------------------------
+    // The state of the INVENTORY reservation of this order.
+    //
+    //   held     - the stock is reserved for this order and is still committed
+    //   consumed - the goods left the building (the stock is NOT restored)
+    //   released - the reservation was released and the stock was restored
+    //
+    // It is NULL on legacy orders: they never reserved stock, so they must
+    // never have stock restored either.
+    reservationStatus: {
+        type: String,
+        enum: ['held', 'consumed', 'released'],
+        default: null,
+    },
+    // When the reservation was released.
+    reservationReleasedAt: { type: Date, default: null },
+
+    // --- Phase 3B: Stripe reconciliation tracking ---------------------------
+    // The state of the reconciliation between a locally expired reservation
+    // and the ACTUAL Stripe Checkout Session state.
+    //
+    //   not_required  - the reservation has not expired yet
+    //   pending       - it expired and the reconciliation has not run yet
+    //   claimed       - a worker is reconciling it right now
+    //   retryable     - Stripe could not be reached, or the session is still
+    //                  open / processing. The stock stays RESERVED.
+    //   paid          - Stripe confirmed the payment
+    //   released      - Stripe confirmed the session expired unpaid and the
+    //                  stock was released
+    //   manual_review - the session is invalid, mismatched or unrecoverable.
+    //                  The stock stays RESERVED and a human has to look.
+    stripeReconciliationStatus: {
+        type: String,
+        enum: [
+            'not_required', 'pending', 'claimed', 'retryable',
+            'paid', 'released', 'manual_review',
+        ],
+        default: 'not_required',
+    },
+    // How many times the reconciliation was attempted.
+    stripeReconciliationAttempts: {
+        type: Number,
+        default: 0,
+        min: 0,
+        validate: {
+            validator: (value) => value === undefined || isNonNegativeInteger(value),
+            message: 'stripeReconciliationAttempts must be a whole, non-negative number',
+        },
+    },
+    // When the reconciliation was last attempted.
+    stripeReconciliationLastAttemptAt: { type: Date, default: null },
+    // When the reconciliation may be attempted again.
+    stripeReconciliationNextAttemptAt: { type: Date, default: null },
+    // A SAFE error code. It never contains a Stripe response body or a secret.
+    stripeReconciliationError: { type: String, default: '' },
+    // The reconciliation lease. It is an opaque random token.
+    stripeReconciliationLeaseOwner: { type: String, default: null },
+    stripeReconciliationLeaseExpiresAt: { type: Date, default: null },
+
+    // --- Phase 5: COD payment audit ----------------------------------------
+    // Who recorded the cash collection, and when. It is written by the
+    // authorised Admin action only.
+    paymentMarkedAt: { type: Date, default: null },
+    paymentMarkedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+
+    // --- Phase 5: cart cleanup lifecycle -----------------------------------
+    // The cleanup worker always filters on the PERSISTED field, so a legacy
+    // order that has no `cleanupState` at all is never picked up - a Mongoose
+    // schema default only ever reaches a newly written document.
+    cleanupState: {
+        type: String,
+        enum: ['pending', 'completed', 'exhausted'],
+        default: 'pending',
+    },
+    // The durable number of cleanup CLAIM attempts. It is incremented by the
+    // claim itself, so a failed cleanup still consumes an attempt.
+    cleanupAttempts: {
+        type: Number,
+        default: 0,
+        min: 0,
+        validate: {
+            validator: (value) => value === undefined || isNonNegativeInteger(value),
+            message: 'cleanupAttempts must be a whole, non-negative number',
+        },
+    },
+    // The cleanup worker lease.
+    cleanupLockOwner: { type: String, default: null },
+    cleanupLockExpiresAt: { type: Date, default: null },
+    // The manual recovery lease.
+    recoveryLockOwner: { type: String, default: null },
+    recoveryLockExpiresAt: { type: Date, default: null },
 });
 const medicineSchema = new mongoose.Schema({
     medicine_name: { type: String, required: true },
@@ -42,6 +325,47 @@ const medicineSchema = new mongoose.Schema({
     category: { type: String },
     excellent_review_percent: { type: Number, default: 0 },
     top_rated: { type: Boolean, default: false },
+
+    // --- Phase 5: inventory accounting -----------------------------------
+    // `onHand` is the quantity of the medicine that is physically present and
+    // NOT yet committed to an order.
+    //
+    //   null - the quantity has NOT been verified yet. The medicine is NOT
+    //          purchasable and must never be reserved. Legacy medicines have
+    //          no value here, because a schema default is never written back
+    //          to an existing document.
+    //   0    - the stock was verified and the medicine is explicitly out of
+    //          stock.
+    //   > 0  - the verified quantity that is still available to commit.
+    //
+    // A reservation DECREMENTS `onHand` and INCREMENTS `reservedStock` in the
+    // same atomic update, so the units are committed exactly once. Releasing a
+    // reservation reverses both. The physical total is `onHand + reservedStock`.
+    //
+    // No quantity is ever invented: an administrator has to enter the real
+    // number through the stock management endpoint.
+    onHand: {
+        type: Number,
+        default: null,
+        validate: {
+            validator: (value) => value === null || value === undefined || isNonNegativeInteger(value),
+            message: 'onHand must be a whole, non-negative number or null',
+        },
+    },
+    // The quantity currently committed to orders that have not been cancelled.
+    //
+    // It is released exactly once, per order, from the order's own
+    // `reservedItems` snapshot - never from an aggregate - so one order can
+    // never release another order's reservation.
+    reservedStock: {
+        type: Number,
+        min: 0,
+        default: 0,
+        validate: {
+            validator: (value) => value === undefined || isNonNegativeInteger(value),
+            message: 'reservedStock must be a whole, non-negative number',
+        },
+    },
 });
 
 /**
@@ -101,6 +425,98 @@ const doctorCredentialSchema = new mongoose.Schema({
     uploadedAt: { type: Date, default: Date.now },
 }, { _id: false });
 
+/**
+ * The working hours of a doctor, expressed in the doctor's LOCAL time.
+ *
+ * Both bounds are 24-hour "HH:mm" clock times and the start must be earlier
+ * than the end. A profile that has no working hours yet stores `null`, so the
+ * existing availability route keeps using its own 09:00-17:00 fallback.
+ */
+const workingHoursSchema = new mongoose.Schema({
+    start: {
+        type: String,
+        default: null,
+        validate: {
+            validator: (value) => value === null || value === undefined || isClockTime(value),
+            message: 'workingHours.start must be a HH:mm clock time',
+        },
+    },
+    end: {
+        type: String,
+        default: null,
+        validate: {
+            validator: (value) => value === null || value === undefined || isClockTime(value),
+            message: 'workingHours.end must be a HH:mm clock time',
+        },
+    },
+}, { _id: false });
+
+workingHoursSchema.pre('validate', function validateWorkingHourOrder(next) {
+    const { start, end } = this;
+    if (start && end && isClockTime(start) && isClockTime(end) && start >= end) {
+        this.invalidate('workingHours', 'workingHours.start must be earlier than workingHours.end');
+    }
+    next();
+});
+
+/**
+ * The seven weekday names the weekly working-hours configuration uses.
+ *
+ * The existing `availability` array already stores weekday names in exactly
+ * this spelling ('Monday', 'Wednesday', ...), so the same vocabulary is reused
+ * and no existing catalogue value has to be rewritten.
+ */
+const WEEKDAY_NAMES = [
+    'Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday',
+];
+
+/**
+ * ONE working-hour interval of ONE weekday, in the doctor's LOCAL time.
+ *
+ * The weekly configuration is a LIST of these entries, so a doctor can work
+ * two separate intervals on the same day (for example 09:00-12:00 and
+ * 14:00-17:00). Overlapping intervals of the same day are rejected - they
+ * would generate the same slot twice.
+ */
+const weeklyWorkingHourSchema = new mongoose.Schema({
+    day: { type: String, enum: WEEKDAY_NAMES, required: true },
+    start: {
+        type: String,
+        required: true,
+        validate: {
+            validator: (value) => value === undefined || isClockTime(value),
+            message: 'weeklyWorkingHours.start must be a HH:mm clock time',
+        },
+    },
+    end: {
+        type: String,
+        required: true,
+        validate: {
+            validator: (value) => value === undefined || isClockTime(value),
+            message: 'weeklyWorkingHours.end must be a HH:mm clock time',
+        },
+    },
+}, { _id: false });
+
+/**
+ * Rejects an interval that ends before it starts and two overlapping
+ * intervals of the same weekday.
+ */
+weeklyWorkingHourSchema.pre('validate', function validateWeeklyInterval(next) {
+    const { day, start, end } = this;
+    if (isClockTime(start) && isClockTime(end) && start >= end) {
+        this.invalidate('weeklyWorkingHours', 'weeklyWorkingHours.start must be earlier than weeklyWorkingHours.end');
+    }
+    next();
+});
+
+const weeklyWorkingHoursSchema = new mongoose.Schema({
+    weeklyWorkingHours: {
+        type: [weeklyWorkingHourSchema],
+        default: [],
+    },
+});
+
 const doctorSchema = new mongoose.Schema({
     name: { type: String, required: true },
     image: { type: String },
@@ -158,6 +574,79 @@ const doctorSchema = new mongoose.Schema({
         default: [],
         select: false,
     },
+
+    // --- Phase 5: availability configuration -------------------------------
+    // The working-day configuration continues to live in the existing
+    // `availability` array (weekday names such as 'Monday'). It is left
+    // untouched on purpose: the values already stored in the catalogue are
+    // not restricted to a fixed list, and narrowing them would invalidate
+    // existing profiles.
+    //
+    // The IANA time zone the doctor's working hours and local dates refer to.
+    // It is NULL until an administrator configures it - no time zone is ever
+    // invented for an existing profile.
+    timeZone: {
+        type: String,
+        default: null,
+        validate: {
+            validator: (value) => value === null || value === undefined || isValidTimeZone(value),
+            message: 'timeZone must be a valid IANA time zone identifier',
+        },
+    },
+    // The doctor's working hours in the doctor's LOCAL time. It is NULL until
+    // it is configured; the existing availability route keeps using its own
+    // 09:00-17:00 fallback for a profile that has no working hours yet.
+    workingHours: {
+        type: workingHoursSchema,
+        default: null,
+    },
+    // --- Phase 5: weekly working hours ---------------------------------------
+    // The CANONICAL weekly working-hours configuration.
+    //
+    // It is a LIST of `{ day, start, end }` intervals, all in the doctor's
+    // LOCAL time. A doctor can therefore work several separate intervals on
+    // the same weekday (for example 09:00-12:00 and 14:00-17:00), which is
+    // what the slot generator needs in order to produce the correct slots.
+    //
+    // BACKWARD COMPATIBILITY:
+    //   - The pre-existing `availability` array (weekday names) and the
+    //     pre-existing single `workingHours` interval are LEFT UNTOUCHED. A
+    //     profile that was configured before this field existed keeps
+    //     working: the slot generator falls back to those two fields when no
+    //     weekly configuration is present.
+    //   - The new field defaults to an EMPTY array, so no existing profile is
+    //     ever given a fabricated schedule.
+    weeklyWorkingHours: {
+        type: [weeklyWorkingHourSchema],
+        default: [],
+    },
+    // The length of one selectable appointment slot, in minutes.
+    slotDurationMinutes: {
+        type: Number,
+        default: 60,
+        min: 5,
+        max: 480,
+        validate: {
+            validator: (value) => value === undefined || isPositiveInteger(value),
+            message: 'slotDurationMinutes must be a whole number greater than zero',
+        },
+    },
+    // The maximum number of appointments this doctor may have on one
+    // available calendar day.
+    //
+    // This is a CAPACITY, not a promise of selectable slots. A day can hold at
+    // most 20 appointments, but a doctor whose working hours only generate
+    // eight slots can only ever offer eight of them.
+    dailyCapacity: {
+        type: Number,
+        default: 20,
+        min: 1,
+        max: 100,
+        validate: {
+            validator: (value) => value === undefined || isPositiveInteger(value),
+            message: 'dailyCapacity must be a whole number greater than zero',
+        },
+    },
 });
 
 // A catalogue profile may be linked to at most one authenticated account, and
@@ -192,6 +681,45 @@ const normalizeLicenseNumber = (value) => {
     const trimmed = value.trim().toUpperCase();
     return trimmed ? trimmed : undefined;
 };
+
+/**
+ * Rejects two OVERLAPPING working-hour intervals of the same weekday.
+ *
+ * Overlapping intervals would generate the same slot twice, so they are a
+ * configuration error rather than a harmless redundancy. The check runs on
+ * every save, so no code path - not even a direct `Doctor.create()` - can
+ * store an overlapping schedule.
+ */
+doctorSchema.pre('validate', function validateWeeklyWorkingHours(next) {
+    const entries = this.weeklyWorkingHours || [];
+    const byDay = new Map();
+
+    entries.forEach((entry) => {
+        if (!entry || !isClockTime(entry.start) || !isClockTime(entry.end)) return;
+        if (!byDay.has(entry.day)) byDay.set(entry.day, []);
+        byDay.get(entry.day).push([entry.start, entry.end]);
+    });
+
+    let overlap = null;
+    byDay.forEach((intervals, day) => {
+        intervals.sort((a, b) => (a[0] < b[0] ? -1 : 1));
+        for (let i = 1; i < intervals.length; i += 1) {
+            // The earlier interval ends after the next one starts -> overlap.
+            if (intervals[i - 1][1] > intervals[i][0]) {
+                overlap = day;
+                return;
+            }
+        }
+    });
+
+    if (overlap) {
+        this.invalidate(
+            'weeklyWorkingHours',
+            `weeklyWorkingHours intervals of ${overlap} must not overlap`
+        );
+    }
+    next();
+});
 
 /**
  * Normalises the licence number on every write.
@@ -230,13 +758,195 @@ doctorSchema.set('toJSON', {
     },
 });
 
+/**
+ * The Phase 5 appointment LIFECYCLE states.
+ *
+ * They are deliberately separate from the legacy `status` field, which only
+ * knows 'Pending' and 'Paid'.
+ */
+const APPOINTMENT_LIFECYCLE_STATUSES = [
+    'Reserved', 'Confirmed', 'Completed', 'Cancelled', 'Expired',
+];
+
+/**
+ * The Phase 5 appointment PAYMENT states.
+ *
+ * A payment failure is a PAYMENT state, never a lifecycle state. There is no
+ * 'failed' appointment status.
+ */
+const APPOINTMENT_PAYMENT_STATUSES = ['pending', 'paid', 'failed', 'refunded', 'refund_pending'];
+
+/**
+ * The cancellation / refund request state of a paid appointment.
+ *
+ * While a refund is pending or retryable the appointment STAYS 'Confirmed' and
+ * keeps consuming its daily capacity, so its slot stays protected. Only a
+ * verified refund success moves it to 'Cancelled'.
+ */
+const APPOINTMENT_CANCELLATION_STATUSES = ['none', 'requested', 'refunded'];
+
 const appointmentSchema = new mongoose.Schema({
     userEmail: String,
     doctorId: { type: mongoose.Schema.Types.ObjectId, ref: 'Doctor' },
     date: Date,
     time: String,
     status: { type: String, default: 'Pending' },
+
+    // --- Phase 5: booking and payment lifecycle ----------------------------
+    // The authenticated patient. It is always derived from the verified token;
+    // `userEmail` is retained for backward compatibility.
+    userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    // The doctor's LOCAL calendar date ("YYYY-MM-DD"). It is the capacity key
+    // and it is NOT the same thing as the legacy UTC-midnight `date` field.
+    localDateKey: { type: String, default: null },
+    // The IANA time zone the doctor's local date and time refer to.
+    timeZone: {
+        type: String,
+        default: null,
+        validate: {
+            validator: (value) => value === null || value === undefined || isValidTimeZone(value),
+            message: 'timeZone must be a valid IANA time zone identifier',
+        },
+    },
+    // The client supplied idempotency key of the booking attempt, scoped to
+    // the authenticated patient. It is ABSENT (not null) until it is known.
+    bookingIdempotencyKey: { type: String, default: undefined },
+    // The canonical fingerprint of the booking request.
+    payloadFingerprint: { type: String, default: undefined },
+    // The canonical LIFECYCLE state. It is NULL on legacy documents, so a
+    // legacy 'Pending' or 'Paid' row is never silently classified as a new
+    // lifecycle state. The legacy `status` field is preserved untouched.
+    appointmentStatus: {
+        type: String,
+        enum: APPOINTMENT_LIFECYCLE_STATUSES,
+        default: null,
+    },
+    // The canonical PAYMENT state. NULL on legacy documents - a legacy 'Paid'
+    // row does NOT mean the payment was verified.
+    paymentStatus: {
+        type: String,
+        enum: APPOINTMENT_PAYMENT_STATUSES,
+        default: null,
+    },
+    // Appointments are always paid with Stripe. There is no COD option.
+    paymentMethod: { type: String, enum: ['stripe'], default: null },
+    // Every new appointment is charged in US dollars.
+    currency: { type: String, default: 'usd', trim: true, lowercase: true },
+    // The authoritative fee in integer cents, taken from the doctor's current
+    // `consultation_fee`. A client supplied fee is never accepted.
+    totalAmountCents: {
+        type: Number,
+        default: null,
+        min: 0,
+        validate: {
+            validator: (value) => value === null || value === undefined || isNonNegativeInteger(value),
+            message: 'totalAmountCents must be a whole, non-negative number or null',
+        },
+    },
+    // The Stripe references. They are ABSENT (not null) until they are known.
+    stripeCheckoutSessionId: { type: String, default: undefined },
+    stripePaymentIntentId: { type: String, default: undefined },
+    // The hosted Checkout URL the patient is redirected to. It is created by
+    // Stripe and returned to the patient; it never carries a secret.
+    stripeCheckoutUrl: { type: String, default: undefined },
+    // The EXACT Stripe Checkout Session creation request of this appointment.
+    // It is written BEFORE the Stripe call, so a session whose id could not
+    // be persisted can be recovered later by replaying the IDENTICAL request
+    // with the SAME idempotency key - Stripe then returns the ORIGINAL
+    // session instead of creating a second one.
+    stripeCheckoutRequest: { type: mongoose.Schema.Types.Mixed, default: undefined },
+    // The stable Stripe idempotency key of that request. It is derived from
+    // the appointment id and is never accepted from a client.
+    stripeSessionIdempotencyKey: { type: String, default: undefined },
+    // When the Checkout Session creation was first attempted. It bounds the
+    // Stripe idempotency retention window in which the recovery is safe.
+    stripeCheckoutCreatedAt: { type: Date, default: null },
+    // When the slot was reserved and when the reservation expires.
+    reservedAt: { type: Date, default: null },
+    reservationExpiresAt: { type: Date, default: null },
+    // --- Phase 5: capacity accounting ---------------------------------------
+    // Whether this appointment currently HOLDS a daily capacity unit.
+    //
+    // It is set to TRUE by the reservation transaction and to FALSE by the
+    // single guarded release transition. It is the marker that makes the
+    // release exactly-once: a second worker that finds `capacityHeld: false`
+    // never decrements the counter again.
+    capacityHeld: { type: Boolean, default: false },
+    // When the capacity unit was released and why.
+    capacityReleasedAt: { type: Date, default: null },
+    capacityReleaseReason: { type: String, default: '' },
+    // The reconciliation state of an appointment whose reservation expired.
+    //
+    // It mirrors the medicine order's reconciliation protocol so the two
+    // workers behave identically: a durable lease, a bounded number of
+    // attempts and an explicit manual-review state.
+    stripeReconciliationStatus: {
+        type: String,
+        enum: [
+            'not_required', 'pending', 'claimed', 'retryable',
+            'paid', 'released', 'manual_review',
+        ],
+        default: 'not_required',
+    },
+    stripeReconciliationAttempts: {
+        type: Number,
+        default: 0,
+        min: 0,
+        validate: {
+            validator: (value) => value === undefined || isNonNegativeInteger(value),
+            message: 'stripeReconciliationAttempts must be a whole, non-negative number',
+        },
+    },
+    stripeReconciliationLastAttemptAt: { type: Date, default: null },
+    stripeReconciliationNextAttemptAt: { type: Date, default: null },
+    // A SAFE error code. It never contains a Stripe response body or a secret.
+    stripeReconciliationError: { type: String, default: '' },
+    // The durable reconciliation lease.
+    stripeReconciliationLeaseOwner: { type: String, default: null },
+    stripeReconciliationLeaseExpiresAt: { type: Date, default: null },
+    // The cancellation / refund request state.
+    cancellationStatus: {
+        type: String,
+        enum: APPOINTMENT_CANCELLATION_STATUSES,
+        default: 'none',
+    },
+    // When a cancellation (and therefore a refund request) was made.
+    cancellationRequestedAt: { type: Date, default: null },
+    // When a VERIFIED Stripe transition confirmed the payment. It is written
+    // by the webhook only and is never accepted from a client.
+    paymentVerifiedAt: { type: Date, default: null },
+    // --- Phase 5: local slot reconstruction ---------------------------------
+    // The LOCAL end time of the slot ("HH:mm"). Together with `localDateKey`,
+    // `time` and `timeZone` it reconstructs the original local appointment.
+    localEndTime: { type: String, default: null },
+    // The UTC offset (in minutes) that was in effect at the slot start. It
+    // makes the daylight-saving decision of the original booking explicit and
+    // reproducible.
+    utcOffsetMinutes: { type: Number, default: null },
+    // The slot length that was used when the appointment was booked.
+    slotDurationMinutes: { type: Number, default: null },
 });
+
+/**
+ * The appointment statuses the application ACTUALLY writes.
+ *
+ * This is the complete, verified status vocabulary of the appointment
+ * lifecycle:
+ *
+ *   Pending - the default a new appointment is created with
+ *             (`POST /appointments` never sets a status explicitly).
+ *   Paid    - written by `PUT /appointments/:id/pay`, i.e. it is the
+ *             PAYMENT state and nothing else. It is NOT a confirmation.
+ *
+ * There is no 'Confirmed', 'Completed' or 'Cancelled' value anywhere in the
+ * backend. A cancellation is a hard DELETE owned by the patient or an
+ * administrator (`DELETE /appointments/:id`), so it leaves no row behind.
+ *
+ * The `status` PATH ITSELF is deliberately left as a free-form string so no
+ * legacy document can become invalid. The list is only used to validate the
+ * `status` query filter, which keeps the filter bounded.
+ */
+const APPOINTMENT_STATUSES = ['Pending', 'Paid'];
 
 
 const articleSchema = new mongoose.Schema({
@@ -260,15 +970,114 @@ const reviewSchema = new mongoose.Schema({
     date: { type: Date, default: Date.now },
 });
 
+/**
+ * One line of a shopping cart.
+ *
+ * `lineId` is the STABLE identity of the line. It is replaced with a NEW
+ * identifier whenever the identity of the line changes - its medicine or its
+ * quantity - so a purchase snapshot taken before the change can never delete
+ * the modified line. Unrelated additions never change the identity of an
+ * existing line.
+ */
+const cartLineSchema = new mongoose.Schema({
+    lineId: { type: String, default: () => newCartLineId() },
+    // A per-line revision counter. It starts at 0 and is incremented together
+    // with every new `lineId`, so a cleanup can additionally assert the line
+    // revision.
+    lineVersion: {
+        type: Number,
+        default: 0,
+        min: 0,
+        validate: {
+            validator: (value) => value === undefined || isNonNegativeInteger(value),
+            message: 'lineVersion must be a whole, non-negative number',
+        },
+    },
+    // The medicine identity and quantity that the CURRENT `lineId` was issued
+    // for. It is the line's own record of what it represents, so the identity
+    // rule can be enforced without relying on how the array was touched.
+    identityFingerprint: { type: String, default: null },
+    productId: { type: String, required: true },
+    medicineName: { type: String, required: true }, // Updated for consistency
+    price: { type: Number, required: true },
+    image_url: { type: String },
+    quantity: { type: Number, required: true, min: 1 },
+});
+
 const cartSchema = new mongoose.Schema({
     email: { type: String, required: true, unique: true },
-    items: [{
-        productId: { type: String, required: true },
-        medicineName: { type: String, required: true }, // Updated for consistency
-        price: { type: Number, required: true },
-        image_url: { type: String },
-        quantity: { type: Number, required: true, min: 1 },
-    }],
+    items: { type: [cartLineSchema], default: [] },
+    // A counter that is incremented whenever the contents of the cart change.
+    // It is a diagnostic aid only - the cart cleanup never requires the whole
+    // cart to still carry the version it had at checkout time.
+    cartVersion: {
+        type: Number,
+        default: 0,
+        min: 0,
+        validate: {
+            validator: (value) => value === undefined || isNonNegativeInteger(value),
+            message: 'cartVersion must be a whole, non-negative number',
+        },
+    },
+});
+
+/**
+ * Keeps the identity of every cart line in sync with its contents.
+ *
+ * A line that was added or replaced is brand new and already carries a fresh
+ * identifier. A line whose medicine or quantity was edited is REPLACED: it
+ * receives a new identifier and a bumped revision, so a purchase snapshot
+ * taken before the edit no longer matches it and can never delete it.
+ *
+ * The detection uses the line's OWN `identityFingerprint`: the medicine and
+ * quantity that its current `lineId` was issued for. Comparing the two is
+ * exact - an untouched line always matches its fingerprint, no matter how the
+ * array was touched - and it never depends on Mongoose's internal "modified"
+ * bookkeeping.
+ */
+cartSchema.pre('validate', function enforceCartLineIdentity(next) {
+    const seen = new Set();
+    let identityChanged = false;
+
+    this.items.forEach((item) => {
+        const fingerprint = `${item.productId}|${item.quantity}`;
+
+        // A line has to be (re)issued an identity when it has none yet, or
+        // when the medicine or the quantity it stands for changed.
+        if (!item.lineId || item.identityFingerprint !== fingerprint) {
+            item.lineId = newCartLineId();
+            item.lineVersion = (item.lineVersion || 0) + 1;
+            item.identityFingerprint = fingerprint;
+            identityChanged = true;
+        }
+
+        if (seen.has(item.lineId)) {
+            this.invalidate('items', 'Cart lines must have unique identifiers');
+        }
+        seen.add(item.lineId);
+    });
+
+    this.$__cartIdentityChanged = identityChanged;
+    next();
+});
+
+/**
+ * Persists the identity change and tracks how many times the cart changed.
+ *
+ * `markModified` is required: assigning an identifier to a line that was
+ * loaded from the database does not change the document's "dirty" state on
+ * its own, so the write would otherwise be skipped.
+ */
+cartSchema.pre('save', function persistCartLineIdentity(next) {
+    if (this.$__cartIdentityChanged) {
+        this.markModified('items');
+        this.$__cartIdentityChanged = false;
+    }
+
+    if (this.isModified('items')) {
+        this.cartVersion = (this.cartVersion || 0) + 1;
+    }
+    next();
 });
 
 // ---------------------------------------------------------------------------
@@ -449,6 +1258,19 @@ const consentGrantSchema = new mongoose.Schema({
     expiresOn: { type: Date, default: null },
     revokedAt: { type: Date, default: null },
     revokedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    // --- Phase 5: appointment-linked consent --------------------------------
+    // The paid appointment that authorises this grant. It is NULL on every
+    // existing grant, so no historical grant is invalidated, rewritten or
+    // revoked by the change.
+    //
+    // A grant that carries an appointment id can be revoked automatically
+    // when that appointment is cancelled or refunded. A grant without one
+    // keeps exactly the behaviour it has today.
+    appointmentId: { type: mongoose.Schema.Types.ObjectId, ref: 'Appointment', default: null },
+    // When the payment of the linked appointment was VERIFIED. It is written
+    // by the verified payment transition only and is never accepted from a
+    // client. It is NULL on every existing grant.
+    paymentVerifiedAt: { type: Date, default: null },
 }, { timestamps: true });
 
 // The doctor-facing patient list and the consent check both query by
@@ -508,6 +1330,220 @@ const adminAccessAuditLogSchema = new mongoose.Schema({
 adminAccessAuditLogSchema.index({ doctorApplicationId: 1, occurredAt: -1 });
 adminAccessAuditLogSchema.index({ actorId: 1, occurredAt: -1 });
 
+// ---------------------------------------------------------------------------
+// MediMart 2.0 - Phase 5 supporting collections
+// ---------------------------------------------------------------------------
+
+/**
+ * The daily capacity counter of ONE doctor on ONE of the doctor's local
+ * calendar days.
+ *
+ * `localDateKey` is the doctor's LOCAL date ("YYYY-MM-DD"). It is NOT the
+ * legacy UTC-midnight `appointments.date`, so the counter and the active-slot
+ * index always agree on which day a slot belongs to.
+ *
+ * `booked` counts EVERY appointment that currently consumes capacity:
+ *   - a reserved (unpaid) appointment,
+ *   - a confirmed or completed appointment,
+ *   - a paid appointment whose refund is still pending or retryable.
+ *
+ * A cancelled or expired appointment only stops counting once its capacity
+ * has actually been released.
+ *
+ * The lease fields belong to the reconciliation protocol. The reconciliation
+ * worker takes the lease, recalculates the count and writes it back only while
+ * it still holds an unexpired lease, so an expired worker can never overwrite
+ * a newer booking count.
+ */
+const doctorDayCapacitySchema = new mongoose.Schema({
+    // The catalogue profile id (`doctor_info._id`). It is NEVER the doctor's
+    // `usersInfo._id`.
+    doctorId: { type: mongoose.Schema.Types.ObjectId, ref: 'Doctor', required: true },
+    // The doctor's local calendar date, "YYYY-MM-DD".
+    localDateKey: { type: String, required: true },
+    // The maximum number of appointments this doctor may hold on this day.
+    capacity: {
+        type: Number,
+        default: 20,
+        min: 1,
+        validate: {
+            validator: (value) => value === undefined || isPositiveInteger(value),
+            message: 'capacity must be a whole number greater than zero',
+        },
+    },
+    // The number of appointments that currently consume capacity.
+    booked: {
+        type: Number,
+        default: 0,
+        min: 0,
+        validate: {
+            validator: (value) => value === undefined || isNonNegativeInteger(value),
+            message: 'booked must be a whole, non-negative number',
+        },
+    },
+    // The reconciliation lease.
+    locked: { type: Boolean, default: false },
+    lockOwner: { type: String, default: null },
+    lockAcquiredAt: { type: Date, default: null },
+    lockExpiresAt: { type: Date, default: null },
+    // Whether `booked` ALREADY INCLUDES the legacy appointments of this
+    // doctor-day.
+    //
+    // It is FALSE on a freshly created counter (which only knows about the
+    // canonical appointments it has counted itself) and it becomes TRUE when
+    // the reconciliation backfill seeds the counter with the legacy rows. The
+    // flag is what stops a legacy appointment from being counted twice.
+    legacyCounted: { type: Boolean, default: false },
+    // When the counter was reconciled with the legacy appointments.
+    legacyReconciledAt: { type: Date, default: null },
+}, { timestamps: true });
+
+/**
+ * The record of ONE Stripe webhook event.
+ *
+ * The event id is the idempotency key of the whole pipeline: the document is
+ * inserted inside the SAME transaction as the business transition, so an
+ * event is never marked processed unless its business effect was committed.
+ *
+ * No raw payment payload and no payment credential is stored here - only the
+ * event identity, its type and the business record it refers to.
+ */
+const webhookEventSchema = new mongoose.Schema({
+    // The Stripe event id (`evt_...`). It is unique.
+    eventId: { type: String, required: true },
+    // The Stripe event type.
+    type: { type: String, required: true },
+    // The processing state of the event.
+    processingState: {
+        type: String,
+        enum: ['processing', 'processed', 'failed'],
+        default: 'processing',
+    },
+    // Which kind of business record the event refers to.
+    businessType: { type: String, enum: ['order', 'appointment'], default: null },
+    // The id of that business record.
+    businessId: { type: mongoose.Schema.Types.ObjectId, default: null },
+    // When the event was processed successfully.
+    processedAt: { type: Date, default: null },
+    // A short, non-sensitive failure description.
+    lastError: { type: String, default: '' },
+}, { timestamps: true });
+
+/**
+ * A durable refund job for ONE business payment.
+ *
+ * Only FULL refunds are in scope. There is deliberately no partial or
+ * multiple-refund workflow, so one business/payment combination can have at
+ * most one refund attempt.
+ *
+ * `refundIdempotencyKey` is the stable identity of the refund. It is derived
+ * from the business record and the Stripe PaymentIntent - never from the
+ * webhook event id - so two different success event types for the same
+ * payment reuse the SAME attempt.
+ */
+const refundAttemptSchema = new mongoose.Schema({
+    // Which kind of business record is being refunded.
+    businessType: { type: String, enum: ['order', 'appointment'], required: true },
+    // The id of that business record.
+    businessId: { type: mongoose.Schema.Types.ObjectId, required: true },
+    // The Stripe PaymentIntent that was charged.
+    stripePaymentIntentId: { type: String, required: true },
+    // The Stripe refund id, once the refund exists.
+    stripeRefundId: { type: String, default: null },
+    // The stable idempotency key of this refund.
+    refundIdempotencyKey: { type: String, required: true },
+    // The state of the refund attempt.
+    status: {
+        type: String,
+        enum: ['pending', 'succeeded', 'failed', 'retryable'],
+        default: 'pending',
+    },
+    // The refunded amount in integer cents.
+    amountCents: {
+        type: Number,
+        required: true,
+        min: 1,
+        validate: {
+            validator: (value) => value === undefined || isPositiveInteger(value),
+            message: 'amountCents must be a whole number greater than zero',
+        },
+    },
+    // Every refund is issued in US dollars.
+    currency: { type: String, default: 'usd', trim: true, lowercase: true },
+    // Why the refund was requested.
+    reason: { type: String, default: '' },
+    // Retry and reconciliation metadata.
+    retryCount: {
+        type: Number,
+        default: 0,
+        min: 0,
+        validate: {
+            validator: (value) => value === undefined || isNonNegativeInteger(value),
+            message: 'retryCount must be a whole, non-negative number',
+        },
+    },
+    // A short, non-sensitive description of the last failure.
+    lastError: { type: String, default: '' },
+    completedAt: { type: Date, default: null },
+}, { timestamps: true });
+
+/**
+ * The append-only audit trail of every INVENTORY change.
+ *
+ * The record is written inside the SAME transaction as the stock mutation, so
+ * a rolled back stock change never leaves an audit entry behind.
+ */
+const inventoryAuditLogSchema = new mongoose.Schema({
+    // The medicine whose stock changed.
+    medicineId: { type: mongoose.Schema.Types.ObjectId, ref: 'Medicine', required: true },
+    // What was done: 'reserve', 'release', 'consume', 'adjust', 'set'.
+    action: { type: String, required: true, trim: true },
+    // Why it was done.
+    reason: { type: String, default: '', trim: true },
+    // The stock values before the change.
+    previousOnHand: { type: Number, default: null },
+    previousReserved: { type: Number, default: null },
+    // The stock values after the change.
+    newOnHand: { type: Number, default: null },
+    newReserved: { type: Number, default: null },
+    // The signed change of the physical stock, when the change was a delta.
+    quantityDelta: { type: Number, default: null },
+    // Who performed the change.
+    actorId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    actorRole: { type: String, default: '', trim: true },
+    occurredAt: { type: Date, default: Date.now },
+}, { timestamps: false });
+
+/**
+ * The append-only audit trail of the MANUAL cart cleanup recovery.
+ *
+ * A recovery only ever removes cart lines. It never creates an order, never
+ * reserves or releases inventory and never changes a payment or fulfillment
+ * state.
+ */
+const cleanupAuditLogSchema = new mongoose.Schema({
+    // The administrator who performed the recovery.
+    operatorId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    operatorRole: { type: String, required: true, trim: true },
+    // The order whose cart cleanup was recovered.
+    orderId: { type: mongoose.Schema.Types.ObjectId, ref: 'Order', required: true },
+    // What was done.
+    action: { type: String, required: true, trim: true },
+    // The cart lines the recovery targeted.
+    purchasedLineIds: { type: [String], default: [] },
+    // How many lines were actually removed.
+    deletedLineCount: {
+        type: Number,
+        default: 0,
+        min: 0,
+        validate: {
+            validator: (value) => value === undefined || isNonNegativeInteger(value),
+            message: 'deletedLineCount must be a whole, non-negative number',
+        },
+    },
+    occurredAt: { type: Date, default: Date.now },
+}, { timestamps: false });
+
 const User = mongoose.model('User', userSchema, 'usersInfo');
 const Order = mongoose.model('Order', orderSchema, 'ordersInfo');
 const Medicine = mongoose.model('Medicine', medicineSchema, 'medicine_info');
@@ -533,6 +1569,21 @@ const AdminAccessAuditLog = mongoose.model(
     adminAccessAuditLogSchema,
     'admin_access_audit_logs'
 );
+
+// --- MediMart 2.0 - Phase 5 collections -------------------------------------
+const DoctorDayCapacity = mongoose.model(
+    'DoctorDayCapacity',
+    doctorDayCapacitySchema,
+    'doctor_day_capacity'
+);
+const WebhookEvent = mongoose.model('WebhookEvent', webhookEventSchema, 'webhook_events');
+const RefundAttempt = mongoose.model('RefundAttempt', refundAttemptSchema, 'refund_attempts');
+const InventoryAuditLog = mongoose.model(
+    'InventoryAuditLog',
+    inventoryAuditLogSchema,
+    'inventory_audit_logs'
+);
+const CleanupAuditLog = mongoose.model('CleanupAuditLog', cleanupAuditLogSchema, 'cleanup_audit_logs');
 
 /**
  * The query filter that keeps unapproved SELF-REGISTERED applications out of
@@ -563,13 +1614,28 @@ const publicDoctorFilter = () => ({
 const normalizeEmail = (email) => (typeof email === 'string' ? email.trim().toLowerCase() : email);
 
 /**
+ * Builds the anchored, case-insensitive pattern that matches a user's email.
+ *
+ * The escaping rules live here so every module that looks a user up by email
+ * uses exactly the same pattern and no module has to re-implement them.
+ *
+ * @param {string} email
+ * @returns {RegExp|null} the pattern, or null for an unusable value
+ */
+const emailPattern = (email) => {
+    if (typeof email !== 'string' || !email.trim()) return null;
+    const escaped = email.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`^${escaped}$`, 'i');
+};
+
+/**
  * Case insensitive user lookup. Existing rows were written before the schema
  * lowercased emails, so a strict equality query could miss them.
  */
 const findUserByEmail = (email) => {
-    if (typeof email !== 'string' || !email.trim()) return null;
-    const escaped = email.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    return User.findOne({ email: new RegExp(`^${escaped}$`, 'i') });
+    const pattern = emailPattern(email);
+    if (!pattern) return null;
+    return User.findOne({ email: pattern });
 };
 
 module.exports = {
@@ -590,12 +1656,29 @@ module.exports = {
     ConsentGrant,
     AccessAuditLog,
     AdminAccessAuditLog,
+    // MediMart 2.0 - Phase 5
+    DoctorDayCapacity,
+    WebhookEvent,
+    RefundAttempt,
+    InventoryAuditLog,
+    CleanupAuditLog,
     CONSENT_SCOPES,
     DOCTOR_APPLICATION_STATUSES,
+    APPOINTMENT_STATUSES,
+    APPOINTMENT_LIFECYCLE_STATUSES,
+    APPOINTMENT_PAYMENT_STATUSES,
+    APPOINTMENT_CANCELLATION_STATUSES,
+    WEEKDAY_NAMES,
     RESUBMITTABLE_STATUSES,
     RESUBMISSION_BLOCKED_REASON,
     normalizeEmail,
     normalizeLicenseNumber,
     publicDoctorFilter,
+    emailPattern,
     findUserByEmail,
+    isNonNegativeInteger,
+    isPositiveInteger,
+    isValidTimeZone,
+    isClockTime,
+    newCartLineId,
 };

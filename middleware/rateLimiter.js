@@ -3,6 +3,10 @@ const rateLimit = require('express-rate-limit');
 /**
  * Builds a rate limiter that always answers with a clean `{ error }` JSON body
  * so the frontend `getApiErrorMessage()` helper can display it directly.
+ *
+ * The limiters are DISABLED in the test environment. Every request of the
+ * integration suite arrives from the same address, so a shared bucket would
+ * throttle the suite itself instead of the behaviour under test.
  */
 const createLimiter = ({ windowMs, limit, message }) => rateLimit({
     windowMs,
@@ -10,6 +14,7 @@ const createLimiter = ({ windowMs, limit, message }) => rateLimit({
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     message: { error: message },
+    skip: () => process.env.NODE_ENV === 'test',
 });
 
 /** Login / registration - brute force protection. */

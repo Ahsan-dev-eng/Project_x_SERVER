@@ -4,11 +4,26 @@ const jwt = require('jsonwebtoken');
 const fs = require('fs');
 const path = require('path');
 
-const { User, normalizeEmail, findUserByEmail } = require('../models');
+const { normalizeEmail, findUserByEmail } = require('../models');
+const {
+    resolveUserForFirebaseIdentity,
+    RESOLUTION_STATUS,
+} = require('../services/userResolution');
 
 let firebaseApp = null;
 let firebaseReady = false;
 let firebaseInitAttempted = false;
+
+/**
+ * The token verifier is a dependency, so it can be replaced.
+ *
+ * In production it is the Firebase Admin SDK
+ * (`getAuth(firebaseApp).verifyIdToken`). The test suite swaps it for a
+ * deterministic double, which is the only way to exercise the Firebase code
+ * path without a live Firebase project. The seam is deliberately narrow: it
+ * only replaces HOW a token is verified, never WHETHER a token is verified.
+ */
+let tokenVerifier = null;
 
 /**
  * Returns the secret used to sign the legacy session JWTs.
@@ -44,6 +59,11 @@ const initializeFirebaseAdmin = () => {
         const existingApps = getApps();
         if (existingApps.length) {
             firebaseApp = existingApps[0];
+            // `checkRevoked` is enabled so the Admin SDK also asks Firebase Auth
+            // whether the user's refresh tokens were revoked (for example by a
+            // sign-out or a password change). A revoked token is then reported
+            // as `auth/id-token-revoked` and classified as 'revoked' below.
+            tokenVerifier = (token) => getAuth(firebaseApp).verifyIdToken(token, true);
             firebaseReady = true;
             return true;
         }
@@ -72,10 +92,16 @@ const initializeFirebaseAdmin = () => {
         }
 
         firebaseApp = initializeApp({ credential });
+        // `checkRevoked` is enabled so the Admin SDK also asks Firebase Auth
+        // whether the user's refresh tokens were revoked (for example by a
+        // sign-out or a password change). A revoked token is then reported
+        // as `auth/id-token-revoked` and classified as 'revoked' below.
+        tokenVerifier = (token) => getAuth(firebaseApp).verifyIdToken(token, true);
         firebaseReady = true;
         return true;
     } catch (err) {
         firebaseReady = false;
+        tokenVerifier = null;
         console.error('❌ Firebase Admin SDK initialisation failed:', err.message);
         console.error('   Firebase ID token verification is disabled. Place serviceAccountKey.json in the backend');
         console.error('   root and set GOOGLE_APPLICATION_CREDENTIALS in .env.local to enable it.');
@@ -83,17 +109,68 @@ const initializeFirebaseAdmin = () => {
     }
 };
 
-const isFirebaseReady = () => firebaseReady;
+const isFirebaseReady = () => Boolean(tokenVerifier);
+
+/**
+ * Replaces the token verifier.
+ *
+ * The returned function restores the previous verifier, so a caller (for
+ * example a test) can put the original one back.
+ *
+ * @param {Function|null} verifier receives the raw token, resolves the claims
+ * @returns {Function|null} the verifier that was installed before
+ */
+const setFirebaseTokenVerifier = (verifier) => {
+    const previous = tokenVerifier;
+    tokenVerifier = typeof verifier === 'function' ? verifier : null;
+    firebaseReady = Boolean(tokenVerifier);
+    return previous;
+};
+
+/**
+ * Removes an injected token verifier and restores the real Firebase Admin SDK
+ * verifier.
+ */
+const resetFirebaseTokenVerifier = () => {
+    tokenVerifier = null;
+    firebaseReady = false;
+    return null;
+};
 
 /**
  * Verifies a Firebase ID token with the Admin SDK.
  * Throws when the SDK is unavailable or the token is invalid/expired/revoked.
  */
 const verifyFirebaseIdToken = async (token) => {
-    if (!initializeFirebaseAdmin()) {
+    if (!tokenVerifier) {
         throw new Error('Firebase Admin SDK is not configured on this server.');
     }
-    return getAuth(firebaseApp).verifyIdToken(token);
+    return tokenVerifier(token);
+};
+
+/**
+ * The Firebase Admin SDK error codes that describe WHY a token was refused.
+ */
+const FIREBASE_TOKEN_ERROR_CODES = {
+    EXPIRED: 'auth/id-token-expired',
+    REVOKED: 'auth/id-token-revoked',
+};
+
+/**
+ * Turns a Firebase Admin SDK failure into a coarse classification.
+ *
+ * The classification never contains the token, the reason the SDK gave or any
+ * other internal detail - it only says whether the token was expired, revoked
+ * or simply invalid.
+ *
+ * @param {Error} err the error thrown by the Admin SDK
+ * @returns {'expired'|'revoked'|'invalid'}
+ */
+const classifyFirebaseTokenError = (err) => {
+    const code = (err && (err.code || (err.errorInfo && err.errorInfo.code))) || '';
+    if (code === FIREBASE_TOKEN_ERROR_CODES.EXPIRED) return 'expired';
+    if (code === FIREBASE_TOKEN_ERROR_CODES.REVOKED) return 'revoked';
+    return 'invalid';
 };
 
 /**
@@ -114,51 +191,129 @@ const extractBearerToken = (req) => {
  *   1. Firebase ID token  -> verified with admin.auth().verifyIdToken()
  *   2. Legacy session JWT -> verified with jsonwebtoken using JWT_SECRET
  *
- * Returns `{ user, source, claims }` on success, or `null` when the token is
- * missing, malformed, expired or does not map to a known user.
+ * Returns a structured result so the caller can tell WHY a request failed:
+ *
+ *   { status: 'resolved', user, source, claims } - the caller is known
+ *   { status: 'missing' }                        - no bearer token was sent
+ *   { status: 'expired' }                        - the token had expired
+ *   { status: 'revoked' }                        - the token was revoked
+ *   { status: 'invalid' }                        - the token was malformed
+ *   { status: 'conflict' }                       - the account belongs to a
+ *                                                  different Firebase identity
+ *   { status: 'error', error }                   - the database failed
  */
-const resolveAuthenticatedUser = async (token) => {
-    if (!token) return null;
+const resolveAuthenticatedUserDetailed = async (token) => {
+    if (!token) return { status: 'missing' };
 
     // 1. Native Firebase ID token.
+    let firebaseFailure = null;
     if (isFirebaseReady()) {
         try {
             const decoded = await verifyFirebaseIdToken(token);
-            const email = normalizeEmail(decoded.email);
-            if (!email) return null;
-
-            let user = await findUserByEmail(email);
-            if (!user) {
-                // The account exists in Firebase but has not been registered in the
-                // backend yet - create it with the lowest possible privilege.
-                user = new User({
-                    email,
-                    name: decoded.name || email,
-                    role: 'User',
-                    firebaseUid: decoded.uid,
-                });
-                await user.save();
-                console.log(`👤 Auto-provisioned backend user for ${email}`);
-            } else if (!user.firebaseUid) {
-                user.firebaseUid = decoded.uid;
-                await user.save();
+            const email = normalizeEmail(decoded && decoded.email);
+            if (!email || !decoded.uid) {
+                return { status: 'invalid', source: 'firebase', reason: 'missing-claims' };
             }
 
-            return { user, source: 'firebase', claims: decoded };
+            const resolution = await resolveUserForFirebaseIdentity({
+                uid: decoded.uid,
+                email,
+                name: decoded.name,
+                // A valid Firebase ID token does NOT prove that the holder
+                // owns the mailbox. `email_verified` is the only proof.
+                emailVerified: decoded.email_verified === true,
+            });
+
+            if (resolution.status === RESOLUTION_STATUS.RESOLVED) {
+                return {
+                    status: 'resolved',
+                    user: resolution.user,
+                    source: 'firebase',
+                    claims: decoded,
+                };
+            }
+            if (resolution.status === RESOLUTION_STATUS.CONFLICT) {
+                return {
+                    status: 'conflict',
+                    source: 'firebase',
+                    reason: resolution.reason,
+                    user: resolution.user,
+                };
+            }
+            if (resolution.status === RESOLUTION_STATUS.EMAIL_UNVERIFIED) {
+                return {
+                    status: 'email-unverified',
+                    source: 'firebase',
+                    reason: resolution.reason,
+                    user: resolution.user,
+                };
+            }
+            if (resolution.status === RESOLUTION_STATUS.INVALID) {
+                return { status: 'invalid', source: 'firebase', reason: resolution.reason };
+            }
+            return { status: 'error', source: 'firebase', error: resolution.error };
         } catch (err) {
-            // Not a valid Firebase ID token - fall through to the legacy JWT check.
+            // Not a valid Firebase ID token - fall through to the legacy JWT
+            // check. The failure is kept so the legacy result can be refined
+            // (an EXPIRED Firebase token must stay "expired").
+            firebaseFailure = err;
         }
     }
 
     // 2. Legacy session JWT issued by POST /login.
+    let secret;
     try {
-        const decoded = jwt.verify(token, getJwtSecret());
-        const user = await findUserByEmail(decoded.email);
-        if (!user) return null;
-        return { user, source: 'session', claims: decoded };
+        secret = getJwtSecret();
     } catch (err) {
-        return null;
+        // The server is misconfigured. That is a server error, not a 401.
+        return { status: 'error', source: 'session', error: err };
     }
+
+    let decoded;
+    try {
+        decoded = jwt.verify(token, secret);
+    } catch (err) {
+        if (err && err.name === 'TokenExpiredError') {
+            return { status: 'expired', source: 'session' };
+        }
+        if (firebaseFailure) {
+            // The token was a Firebase token that the Admin SDK refused. An
+            // expired or a revoked Firebase token stays exactly that - it is
+            // never reported as a plain "invalid" token.
+            const firebaseStatus = classifyFirebaseTokenError(firebaseFailure);
+            if (firebaseStatus !== 'invalid') {
+                return { status: firebaseStatus, source: 'firebase' };
+            }
+        }
+        return { status: 'invalid', source: 'session' };
+    }
+
+    let user;
+    try {
+        user = await findUserByEmail(decoded.email);
+    } catch (err) {
+        return { status: 'error', source: 'session', error: err };
+    }
+    if (!user) return { status: 'invalid', source: 'session', reason: 'user-not-found' };
+    return { status: 'resolved', user, source: 'session', claims: decoded };
+};
+
+/**
+ * Resolves the caller and returns the user, or `null` when the token cannot
+ * be resolved.
+ *
+ * This is the original contract of the helper and it is kept intact for
+ * existing callers. The route guards use
+ * `resolveAuthenticatedUserDetailed()` instead, because they need to know WHY
+ * a request failed.
+ *
+ * @param {string} token the raw bearer token
+ * @returns {Promise<{user: object, source: string, claims: object}|null>}
+ */
+const resolveAuthenticatedUser = async (token) => {
+    const result = await resolveAuthenticatedUserDetailed(token);
+    if (result.status !== 'resolved') return null;
+    return { user: result.user, source: result.source, claims: result.claims };
 };
 
 module.exports = {
@@ -166,6 +321,10 @@ module.exports = {
     initializeFirebaseAdmin,
     isFirebaseReady,
     verifyFirebaseIdToken,
+    classifyFirebaseTokenError,
+    setFirebaseTokenVerifier,
+    resetFirebaseTokenVerifier,
     extractBearerToken,
     resolveAuthenticatedUser,
+    resolveAuthenticatedUserDetailed,
 };

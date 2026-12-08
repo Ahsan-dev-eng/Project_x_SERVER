@@ -19,12 +19,20 @@ controllers/
   healthRecords.js        Patient-facing profile / history / allergies / documents
   consent.js              Patient consent grants + access log
   doctorRecords.js        Doctor-facing scoped patient record reads
+  appointments.js         Patient booking, availability read, cancellation, completion
+  doctorAvailability.js   Doctor-owned availability configuration
 services/
   documentService.js      Private document storage (Supabase Storage)
+  appointmentTimezone.js  IANA time zone + daylight-saving local-time resolution
+  appointmentAvailability.js Slot generation, weekly schedule, capacity reporting
+  appointmentCapacity.js  Atomic doctor-day capacity claim / release
+  appointmentService.js   Appointment booking + Stripe Checkout orchestration
+  appointmentPayment.js   Shared appointment payment transitions (webhook + worker)
+  appointmentReconciliation.js Appointment expiry reconciliation worker
 routes/
   auth.js                 /login, /users, /users/me, /users/admin, /users/:email
   catalog.js              medicines, doctors, reviews, articles, categories
-  appointments.js         appointment booking, rescheduling, payment, cancellation
+  appointments.js         appointment booking, availability, cancellation, completion
   commerce.js             cart, orders, payments, vouchers, admin stats
   assistant.js            /chat (Gemini)
   healthRecords.js        /health-records/* (patient + doctor facing)
@@ -37,8 +45,86 @@ scripts/
   checkFirebaseSetup.js   Validates the service account key without printing secrets
   listUserRoles.js        Lists database users and their roles
   prefetchMongoBinary.js  Downloads the MongoDB binary used by the Jest suites
+  appointmentLegacyPreflight.js  READ ONLY legacy appointment conflict report
+  appointmentCapacityBackfill.js  Legacy capacity reconciliation (dry run by default)
 tests/                    Jest + Supertest suites (in-memory MongoDB)
 ```
+
+## Appointment booking (Phase 4)
+
+Appointments are always paid online with Stripe. There is no cash-on-delivery
+branch, and a frontend redirect never confirms an appointment - only a
+**verified** Stripe webhook does.
+
+### The lifecycle
+
+| Event | `appointmentStatus` | `paymentStatus` |
+|---|---|---|
+| New Stripe booking | `Reserved` | `pending` |
+| Verified Stripe payment | `Confirmed` | `paid` |
+| Stripe session expires unpaid | `Expired` | `failed` |
+| Patient cancels an unpaid reservation | `Cancelled` | `failed` |
+| Consultation completed | `Completed` | `paid` |
+| Late payment after the expiry | `Expired` | `refund_pending` |
+| Successful late-payment refund | `Expired` | `refunded` |
+
+A legacy `status: 'Paid'` row is **not** proof of a verified Stripe payment.
+
+### The weekly schedule
+
+A doctor configures their availability with `weeklyWorkingHours`, a list of
+`{ day, start, end }` intervals in the doctor's **local** time. Several
+intervals per weekday are allowed; two overlapping intervals of the same
+weekday are rejected. The pre-existing `availability` array and the
+pre-existing `workingHours` interval are left untouched and are still honoured
+when no weekly configuration exists.
+
+### Routes
+
+| Method | Route | Purpose |
+|---|---|---|
+| `GET` | `/doctor/availability` | The authenticated doctor's own configuration |
+| `PUT` | `/doctor/availability` | Update the authenticated doctor's own configuration |
+| `GET` | `/appointments/availability/:doctorId` | Patient-facing availability of an approved doctor |
+| `POST` | `/appointments` | Book a slot and receive a Stripe Checkout URL |
+| `PUT` | `/appointments/:id/cancel` | Cancel an unpaid reservation (releases the capacity) |
+| `PUT` | `/appointments/:id/complete` | Mark a confirmed appointment as completed |
+
+An availability change that would invalidate an existing Reserved or Confirmed
+booking is **refused** with a `409`. The daily capacity may also not be reduced
+below the number of appointments a day already holds. Existing bookings keep
+their original UTC instant and their original local-date identity - they are
+never rescheduled or cancelled.
+
+The pre-existing catalogue route `GET /doctors/:doctorId/availability` keeps
+working unchanged, so the current frontend contract is not affected.
+
+`GET /appointments/availability/:doctorId` accepts
+`?from=YYYY-MM-DD&days=N` (default: the next 30 days, maximum 90). It answers
+with the local date, the time zone, the slot start and end, the availability
+and the capacity. The **daily capacity** and the **number of distinct slots**
+are always reported separately - a capacity of 20 never implies twenty
+selectable times.
+
+### Legacy appointments
+
+Legacy rows (without an `appointmentStatus`) keep blocking their slot and
+keep counting towards the daily capacity until they are explicitly resolved.
+They are never silently expired, deleted, cancelled or converted.
+
+The active-slot unique index does **not** protect a legacy slot: its partial
+filter only covers the canonical lifecycle states. The booking transaction
+therefore checks the legacy rows itself, inside the transaction that creates
+the appointment.
+
+* `npm run phase5:appointment-preflight` - **read only** report of the legacy
+  rows, the duplicate-slot conflicts and the doctor-days that need a counter.
+* `npm run phase5:appointment-backfill` - the capacity reconciliation. It is a
+  **dry run by default**; `--apply` is required to write anything. The write
+  is a compare-and-set, so a counter that a booking changed in the meantime is
+  never overwritten.
+
+
 
 ## Setup
 
@@ -263,6 +349,91 @@ The first run downloads the MongoDB binary. To pre-fetch it:
 ```bash
 node scripts/prefetchMongoBinary.js
 ```
+
+# Stripe test mode (MediMart 2.0 - Phase 3)
+
+The online medicine payment uses **Stripe TEST MODE only**. A live key
+(`sk_live_...`) is rejected by the backend on purpose, and there is no
+live-mode fallback.
+
+## Required environment variables
+
+| Variable | Purpose |
+| --- | --- |
+| `STRIPE_SECRET_KEY` | The test-mode secret API key. It must start with `sk_test_`. |
+| `STRIPE_WEBHOOK_SECRET` | The signing secret of the webhook endpoint. |
+| `STRIPE_SUCCESS_URL` | Absolute http(s) URL the customer returns to after paying. |
+| `STRIPE_CANCEL_URL` | Absolute http(s) URL the customer returns to after cancelling. |
+
+None of them are required for cash-on-delivery orders or for the rest of the
+backend. Copy `.env.example` to `.env.local` and fill the values in.
+
+## Running the backend locally
+
+```bash
+npm install
+npm start          # http://localhost:3001
+```
+
+## Forwarding webhooks with the Stripe CLI
+
+With the Stripe CLI installed and logged in:
+
+```bash
+stripe login
+stripe listen --forward-to localhost:3001/webhooks/stripe
+```
+
+The CLI prints a `whsec_...` signing secret. Put it in `STRIPE_WEBHOOK_SECRET`
+and restart the backend. Register the same endpoint in the Stripe dashboard
+(`https://<your-host>/webhooks/stripe`) with the events
+`checkout.session.completed`, `checkout.session.async_payment_succeeded`,
+`checkout.session.async_payment_failed` and `checkout.session.expired`.
+
+Use a Stripe **test card** such as `4242 4242 4242 4242` (any future expiry
+and any CVC). The card `4000 0000 0000 0341` declines the payment.
+
+## What to test
+
+1. **Successful payment** - place an order with `paymentMethod: "stripe"`,
+   open the returned `checkoutUrl`, pay with the test card and confirm that
+   `paymentStatus` becomes `paid` while `fulfillmentStatus` stays `pending`.
+2. **Failed / expired checkout** - cancel the payment, or let the session
+   expire, and confirm that the reserved stock is released exactly once.
+   The release only happens after Stripe confirms that the Checkout Session
+   expired **and** was never paid - a missing webhook alone never releases
+   the reserved medicine.
+3. **Late payment** - let the reservation expire and then pay the session.
+   The order must move to `refund_pending` and a refund must be initiated by
+   the refund job. See the background jobs below.
+4. **COD isolation** - a cash-on-delivery order must never be changed by a
+   Stripe event.
+
+## Background recovery jobs
+
+The refund retries, the expired-reservation release and the cart cleanup are
+**disabled by default**. Enable the in-process scheduler explicitly:
+
+```bash
+BACKGROUND_JOBS_ENABLED=true npm start
+```
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `BACKGROUND_JOBS_ENABLED` | disabled | Only the exact value `true` starts the scheduler. |
+| `BACKGROUND_JOBS_INTERVAL_MS` | `60000` | The cycle interval (minimum `10000`). |
+| `BACKGROUND_JOBS_BATCH_SIZE` | `25` | The batch size of every job (maximum `100`). |
+
+The jobs can also be run once, manually:
+
+```bash
+node scripts/runBackgroundJobs.js
+node scripts/runBackgroundJobs.js --job=refunds
+node scripts/runBackgroundJobs.js --job=expired-reservations --batch-size=10
+```
+
+The script refuses to run against a production environment unless
+`--allow-production` is given explicitly.
 
 ## Environment variables
 

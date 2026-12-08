@@ -1,5 +1,6 @@
 const express = require('express');
 const mongoose = require('mongoose');
+const crypto = require('crypto');
 
 const { Order, Cart, User } = require('../models');
 const { requireAuth, requireAdmin, requireOwnerOrAdmin } = require('../middleware/auth');
@@ -14,7 +15,26 @@ const {
     cartUpdateValidation,
     paymentValidation,
     voucherValidation,
+    // MediMart 2.0 - Phase 5
+    orderPlaceValidation,
+    orderFulfillmentValidation,
+    codPaymentValidation,
+    cleanupRecoveryValidation,
 } = require('../middleware/validators');
+const {
+    placeCodOrder,
+    markCodOrderPaid,
+    updateOrderFulfillment,
+    cancelCodOrder,
+    isValidIdempotencyKey,
+    OrderRequestError,
+    StockError,
+} = require('../services/orderService');
+const { placeStripeOrder, StripeRequestError } = require('../services/stripeOrderService');
+const { StripeConfigurationError } = require('../services/stripeClient');
+const { formatCents } = require('../services/money');
+const { TransactionUnavailableError } = require('../services/transaction');
+const { recoverOrderCleanup, cleanupOrderCart } = require('../services/cartCleanup');
 
 const router = express.Router();
 
@@ -96,31 +116,141 @@ router.delete('/cart', requireAuth, writeLimiter, async (req, res) => {
 
 /**
  * POST /orders - place an order.
- * The order is always attributed to the authenticated user and always starts
- * in the 'Pending' state - a client can never mark its own order as Paid.
+ *
+ * MediMart 2.0 (Phase 5): the order is built from the AUTHENTICATED
+ * customer's cart. Every price comes from `medicine_info`, the total is
+ * calculated on the server in integer cents, and the stock is reserved with
+ * guarded atomic updates inside the same transaction as the order.
+ *
+ * A client supplied price, total, medicine name or customer id is never
+ * authoritative. The owner of the order is always the authenticated account.
+ *
+ * TWO PAYMENT METHODS
+ * -------------------
+ *   cod    the order is reserved and becomes payable on delivery. It NEVER
+ *          needs any Stripe configuration.
+ *   stripe the order is reserved and a real Stripe Checkout Session is
+ *          created. The session URL is only returned AFTER the backend has
+ *          persisted the session association.
+ *
+ * The two paths share the authentication, ownership, idempotency, cart
+ * snapshot, backend pricing, stock validation and cart cleanup behaviour.
  */
-router.post('/orders', requireAuth, orderLimiter, orderCreateValidation, handleValidation, async (req, res) => {
-    const { email, name, phoneNumber, address, items, total_price } = req.body;
+router.post('/orders', requireAuth, orderLimiter, orderPlaceValidation, handleValidation, async (req, res) => {
+    const {
+        email,
+        name,
+        phoneNumber,
+        address,
+        paymentMethod = 'cod',
+        idempotencyKey,
+    } = req.body;
+
     try {
-        if (email !== req.user.email && req.user.role !== 'Admin') {
+        // The owner is the authenticated account. A body email of somebody
+        // else is refused, exactly like before.
+        if (email && email !== req.user.email && req.user.role !== 'Admin') {
             return res.status(403).json({ error: 'Unauthorized to place an order for this email' });
         }
 
-        const order = {
-            email: req.user.email,
-            name,
-            phoneNumber,
-            address,
-            items,
-            total_price: Number(total_price),
-            status: 'Pending',
-            order_date: new Date(),
+        // The idempotency key may arrive in the body or in the standard
+        // header. Without one the server generates a unique key, so the
+        // existing frontend keeps working (every request creates its own
+        // order) while a client that sends a key gets real idempotency.
+        const headerKey = req.get('Idempotency-Key');
+        const requestedKey = (idempotencyKey || headerKey || '').trim();
+        if (requestedKey && !isValidIdempotencyKey(requestedKey)) {
+            return res.status(400).json({
+                error: 'The idempotency key must be between 8 and 200 printable characters',
+                code: 'order/invalid-idempotency-key',
+            });
+        }
+        const effectiveKey = requestedKey || crypto.randomUUID();
+
+        const delivery = {
+            name: String(name).trim(),
+            phoneNumber: String(phoneNumber).trim(),
+            address: String(address).trim(),
         };
-        const result = await Order.create(order);
-        return res.json({ orderId: result._id });
+
+        const isStripe = paymentMethod === 'stripe';
+        const result = isStripe
+            ? await placeStripeOrder({
+                user: req.user,
+                delivery,
+                idempotencyKey: effectiveKey,
+            })
+            : await placeCodOrder({
+                user: req.user,
+                delivery,
+                paymentMethod: 'cod',
+                idempotencyKey: effectiveKey,
+            });
+
+        const order = result.order;
+
+        // The purchased cart lines are removed only AFTER the order is
+        // durable. A Stripe order that never became payable keeps its cart.
+        if (isStripe) {
+            try {
+                await cleanupOrderCart(order._id);
+            } catch (cleanupError) {
+                console.error('Cart cleanup failed for order', order._id, '-', cleanupError.message);
+            }
+        }
+
+        return res.status(result.created ? 201 : 200).json({
+            // The existing frontend field.
+            orderId: order._id,
+            // The canonical state of the new order.
+            paymentMethod: order.paymentMethod,
+            paymentStatus: order.paymentStatus,
+            fulfillmentStatus: order.fulfillmentStatus,
+            currency: order.currency,
+            totalAmountCents: order.totalAmountCents,
+            total: formatCents(order.totalAmountCents),
+            // The Stripe Checkout Session, when the order is paid online.
+            ...(isStripe
+                ? {
+                    stripeSessionId: result.sessionId,
+                    checkoutUrl: result.checkoutUrl,
+                }
+                : {}),
+            // The order itself, so the client does not need a second request.
+            order: {
+                _id: order._id,
+                email: order.email,
+                name: order.name,
+                phoneNumber: order.phoneNumber,
+                address: order.address,
+                items: order.items,
+                totalAmountCents: order.totalAmountCents,
+                currency: order.currency,
+                paymentMethod: order.paymentMethod,
+                paymentStatus: order.paymentStatus,
+                fulfillmentStatus: order.fulfillmentStatus,
+                status: order.status,
+                order_date: order.order_date,
+            },
+        });
     } catch (err) {
-        console.error('Error placing order:', err);
-        return res.status(500).json({ error: `Error placing order: ${err.message}` });
+        if (err instanceof OrderRequestError || err instanceof StockError) {
+            return res.status(err.status).json({ error: err.message, code: err.code });
+        }
+        if (err instanceof StripeRequestError) {
+            return res.status(err.status).json({ error: err.message, code: err.code });
+        }
+        if (err instanceof StripeConfigurationError) {
+            return res.status(503).json({
+                error: 'Online payment is not available on this server.',
+                code: err.code,
+            });
+        }
+        if (err instanceof TransactionUnavailableError) {
+            return res.status(503).json({ error: err.message });
+        }
+        console.error('Error placing order:', err.name, err.message);
+        return res.status(500).json({ error: 'Error placing order' });
     }
 });
 
@@ -181,57 +311,201 @@ router.get('/orders/:id', requireOwnerOrAdmin, async (req, res, next) => {
 });
 
 
-/** PUT /orders/:id - update the order status. Admin only. */
-router.put('/orders/:id', requireAdmin, orderLimiter, orderStatusValidation, handleValidation, async (req, res) => {
-    const { status } = req.body;
+/**
+ * PUT /orders/:id - update the FULFILLMENT state of an order. Admin only.
+ *
+ * MediMart 2.0 (Phase 5): this endpoint touches the fulfillment state ONLY.
+ * It can never mark an order paid and it never touches `paymentStatus`, the
+ * Stripe references, the amounts or the stock reservation.
+ *
+ * The canonical `fulfillmentStatus` is preferred. The legacy `status` is
+ * still accepted for the existing admin workflow; `Paid` is refused for a
+ * canonical order, because a cash payment is recorded through
+ * `POST /orders/:id/mark-cod-paid`.
+ */
+router.put('/orders/:id', requireAdmin, orderLimiter, orderFulfillmentValidation, handleValidation, async (req, res) => {
+    const { fulfillmentStatus, status } = req.body;
     try {
         const order = await Order.findById(req.params.id);
         if (!order) {
             return res.status(404).json({ error: 'Order not found' });
         }
-        if (order.status === 'Paid') {
-            return res.status(400).json({ error: 'Cannot update a Paid order' });
+
+        // The legacy vocabulary of a canonical order only knows 'Pending' and
+        // 'Shipped'; 'Paid' is a payment state, not a fulfillment state.
+        let requested = fulfillmentStatus;
+        if (!requested) {
+            if (status === 'Paid') {
+                if (order.paymentMethod) {
+                    return res.status(400).json({
+                        error: 'A payment is recorded with POST /orders/:id/mark-cod-paid, not through the fulfillment update.',
+                        code: 'order/payment-not-fulfillment',
+                    });
+                }
+                // A LEGACY order keeps its legacy behaviour: its `status` field
+                // is what the existing admin workflow reads. Its canonical
+                // payment state is never established here.
+                const updated = await Order.updateOne(
+                    { _id: req.params.id },
+                    { $set: { status } }
+                );
+                if (updated.modifiedCount === 0) {
+                    return res.status(400).json({ error: 'Order not found or status unchanged' });
+                }
+                console.log(`Updated legacy order ID: ${req.params.id} to status: ${status}`);
+                return res.json({ modifiedCount: updated.modifiedCount });
+            }
+            if (status === 'Shipped') requested = 'shipped';
+            else if (status === 'Pending') requested = 'pending';
         }
-        const result = await Order.updateOne(
-            { _id: req.params.id },
-            { $set: { status } }
-        );
-        if (result.modifiedCount === 0) {
-            return res.status(400).json({ error: 'Order not found or status unchanged' });
+
+        if (!requested) {
+            return res.status(400).json({
+                error: 'A fulfillment status is required.',
+                code: 'order/fulfillment-required',
+            });
         }
-        console.log(`Updated order ID: ${req.params.id} to status: ${status}`);
-        return res.json({ modifiedCount: result.modifiedCount });
+
+        const updated = await updateOrderFulfillment(req.params.id, requested, {
+            userId: req.user._id,
+            role: req.user.role,
+        });
+        console.log(`Updated order ID: ${req.params.id} fulfillment: ${updated.fulfillmentStatus}`);
+        return res.json({
+            modifiedCount: 1,
+            orderId: updated._id,
+            fulfillmentStatus: updated.fulfillmentStatus,
+            paymentStatus: updated.paymentStatus,
+        });
     } catch (err) {
-        console.error('Error updating order:', err);
+        if (err instanceof OrderRequestError || err instanceof StockError) {
+            return res.status(err.status).json({ error: err.message, code: err.code });
+        }
+        if (err instanceof TransactionUnavailableError) {
+            return res.status(503).json({ error: err.message });
+        }
+        console.error('Error updating order:', err.name, err.message);
         return res.status(500).json({ error: 'Error updating order' });
     }
 });
 
-/** DELETE /orders/:id - cancel an order. Owner or admin only. */
+/**
+ * POST /orders/:id/mark-cod-paid - record a cash collection. Admin only.
+ *
+ * This is the ONLY way a Cash on Delivery order becomes paid. It changes the
+ * payment state and nothing else: the fulfillment state, the stock and the
+ * reservation are untouched.
+ */
+router.post('/orders/:id/mark-cod-paid', requireAdmin, orderLimiter, codPaymentValidation, handleValidation, async (req, res) => {
+    try {
+        const updated = await markCodOrderPaid(req.params.id, { userId: req.user._id });
+        console.log(`Marked order ID: ${updated._id} as paid (cash on delivery)`);
+        return res.json({
+            orderId: updated._id,
+            paymentStatus: updated.paymentStatus,
+            paymentMethod: updated.paymentMethod,
+            fulfillmentStatus: updated.fulfillmentStatus,
+            paidAt: updated.paymentMarkedAt,
+        });
+    } catch (err) {
+        if (err instanceof OrderRequestError) {
+            return res.status(err.status).json({ error: err.message, code: err.code });
+        }
+        console.error('Error marking order paid:', err.name, err.message);
+        return res.status(500).json({ error: 'Error marking order paid' });
+    }
+});
+
+/**
+ * POST /orders/:id/cleanup-recover - manual cart cleanup recovery. Admin only.
+ *
+ * It removes exactly the cart lines the order purchased and it never touches
+ * the payment, fulfillment, inventory or reservation state of the order.
+ */
+router.post('/orders/:id/cleanup-recover', requireAdmin, orderLimiter, cleanupRecoveryValidation, handleValidation, async (req, res) => {
+    try {
+        const result = await recoverOrderCleanup(req.params.id, {
+            operatorId: req.user._id,
+            operatorRole: req.user.role,
+        });
+
+        if (!result.claimed) {
+            return res.status(409).json({
+                error: 'This order cannot be recovered right now - it is being cleaned up or it is already complete.',
+                code: 'cleanup/not-claimable',
+            });
+        }
+
+        if (!result.completed) {
+            return res.status(409).json({
+                error: 'The cleanup could not be completed. Please try again.',
+                code: result.reason || 'cleanup/failed',
+            });
+        }
+
+        return res.json({
+            orderId: req.params.id,
+            deletedLineCount: result.deletedLineCount,
+            cleanupState: 'completed',
+        });
+    } catch (err) {
+        console.error('Error recovering cart cleanup:', err.name, err.message);
+        return res.status(500).json({ error: 'Error recovering cart cleanup' });
+    }
+});
+
+/**
+ * DELETE /orders/:id - cancel an order. Owner or admin only.
+ *
+ * MediMart 2.0 (Phase 5): a CANONICAL order is never hard-deleted. It is
+ * soft-cancelled, its fulfillment state becomes 'cancelled' and its stock
+ * reservation is released EXACTLY ONCE.
+ *
+ * A LEGACY order keeps the existing hard-delete behaviour, because it never
+ * reserved any stock and the existing admin workflow expects the row to
+ * disappear.
+ */
 router.delete('/orders/:id', requireOwnerOrAdmin, writeLimiter, orderIdParamValidation, handleValidation, async (req, res) => {
     const { id } = req.params;
     try {
-        const order = await Order.findOne({ _id: new mongoose.Types.ObjectId(id), email: req.user.email });
+        let order = await Order.findOne({ _id: new mongoose.Types.ObjectId(id), email: req.user.email });
         if (!order) {
             // Admins may cancel any order.
-            const adminOrder = req.isAdmin ? await Order.findById(id) : null;
-            if (!adminOrder) {
+            order = req.isAdmin ? await Order.findById(id) : null;
+            if (!order) {
                 return res.status(404).json({ error: 'Order not found' });
             }
-            if (adminOrder.status === 'Paid' || adminOrder.status === 'Shipped') {
-                return res.status(400).json({ error: `Cannot cancel a ${adminOrder.status} order` });
-            }
-            await Order.deleteOne({ _id: adminOrder._id });
-            return res.json({ message: 'Order cancelled successfully' });
         }
+
+        if (order.paymentMethod) {
+            // A canonical order is soft-cancelled and its stock is released.
+            const result = await cancelCodOrder(order._id);
+            return res.json({
+                message: result.alreadyCancelled
+                    ? 'Order was already cancelled'
+                    : 'Order cancelled successfully',
+                orderId: result.order._id,
+                fulfillmentStatus: result.order.fulfillmentStatus,
+                paymentStatus: result.order.paymentStatus,
+                stockReleased: result.released,
+            });
+        }
+
+        // A legacy order keeps the existing behaviour.
         if (order.status === 'Paid' || order.status === 'Shipped') {
             return res.status(400).json({ error: `Cannot cancel a ${order.status} order` });
         }
         await Order.deleteOne({ _id: order._id });
         return res.json({ message: 'Order cancelled successfully' });
     } catch (err) {
-        console.error('Error cancelling order:', err);
-        return res.status(500).json({ error: `Error cancelling order: ${err.message}` });
+        if (err instanceof OrderRequestError) {
+            return res.status(err.status).json({ error: err.message, code: err.code });
+        }
+        if (err instanceof TransactionUnavailableError) {
+            return res.status(503).json({ error: err.message });
+        }
+        console.error('Error cancelling order:', err.name, err.message);
+        return res.status(500).json({ error: 'Error cancelling order' });
     }
 });
 

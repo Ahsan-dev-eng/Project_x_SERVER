@@ -13,6 +13,9 @@
     "supabase:check": "node scripts/checkSupabaseStorage.js",
     "doctor:prepare-licenses": "node scripts/prepareDoctorLicenseNumbers.js",
     "doctor:check-tx": "node scripts/checkMongoTransactions.js",
+    "phase5:index-preflight": "node scripts/phase5IndexPreflight.js",
+    "phase5:appointment-preflight": "node scripts/appointmentLegacyPreflight.js",
+    "phase5:appointment-backfill": "node scripts/appointmentCapacityBackfill.js",
     "users": "node scripts/listUserRoles.js"
   },
   "keywords": [],
@@ -33,7 +36,8 @@
     "jsonwebtoken": "^9.0.2",
     "mongodb": "^6.18.0",
     "mongoose": "^8.17.1",
-    "multer": "^2.5.0"
+    "multer": "^2.5.0",
+    "stripe": "^18.0.0"
   },
   "devDependencies": {
     "jest": "^30.5.2",

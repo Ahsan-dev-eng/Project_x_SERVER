@@ -1,14 +1,95 @@
-const { extractBearerToken, resolveAuthenticatedUser } = require('./firebase');
+const { extractBearerToken, resolveAuthenticatedUserDetailed } = require('./firebase');
 const { Doctor } = require('../models');
 
 /**
+ * The stable, machine-readable codes that accompany every authentication
+ * failure.
+ *
+ * The `error` field stays a human readable sentence, and the `code` field is
+ * an ADDITIVE marker a client can branch on. The frontend API layer already
+ * understands `TOKEN_EXPIRED` (and `JWT_EXPIRED` / `SESSION_EXPIRED`), so an
+ * expired backend session can be renewed through Firebase without guessing.
+ *
+ * The codes are deliberately narrow:
+ *   - only `TOKEN_EXPIRED` describes a token that can be renewed,
+ *   - `TOKEN_INVALID` covers malformed tokens and refused Firebase tokens,
+ *   - `TOKEN_REVOKED` describes a token Firebase explicitly revoked,
+ *   - `TOKEN_MISSING` describes a request that carried no bearer token.
+ */
+const AUTH_ERROR_CODES = {
+    TOKEN_MISSING: 'TOKEN_MISSING',
+    TOKEN_EXPIRED: 'TOKEN_EXPIRED',
+    TOKEN_INVALID: 'TOKEN_INVALID',
+    TOKEN_REVOKED: 'TOKEN_REVOKED',
+    ACCOUNT_LINK_CONFLICT: 'ACCOUNT_LINK_CONFLICT',
+    ACCOUNT_EMAIL_UNVERIFIED: 'ACCOUNT_EMAIL_UNVERIFIED',
+    EMAIL_TOKEN_MISMATCH: 'EMAIL_TOKEN_MISMATCH',
+    SERVICE_UNAVAILABLE: 'AUTH_SERVICE_UNAVAILABLE',
+};
+
+/**
+ * Turns a failed credential resolution into an HTTP response.
+ *
+ * The mapping is deliberate:
+ *   - a missing, expired, revoked or malformed token is 401 (the caller is
+ *     not authenticated),
+ *   - an account that belongs to a different Firebase identity is 403 (the
+ *     caller IS authenticated, but this account is not theirs),
+ *   - a database failure is 500 (the token was fine, the server was not).
+ *
+ * @param {object} res the Express response
+ * @param {object} result the result of `resolveAuthenticatedUserDetailed`
+ */
+const respondAuthFailure = (res, result) => {
+    switch (result && result.status) {
+        case 'missing':
+            return res.status(401).json({
+                error: 'Authorization token required',
+                code: AUTH_ERROR_CODES.TOKEN_MISSING,
+            });
+        case 'expired':
+            return res.status(401).json({
+                error: 'Your session has expired. Please sign in again.',
+                code: AUTH_ERROR_CODES.TOKEN_EXPIRED,
+            });
+        case 'revoked':
+            return res.status(401).json({
+                error: 'Your session has been revoked. Please sign in again.',
+                code: AUTH_ERROR_CODES.TOKEN_REVOKED,
+            });
+        case 'conflict':
+            return res.status(403).json({
+                error: 'This account is linked to a different sign-in method. Contact support to reconnect it.',
+                code: AUTH_ERROR_CODES.ACCOUNT_LINK_CONFLICT,
+            });
+        case 'email-unverified':
+            return res.status(403).json({
+                error: 'This account requires a verified email address. Please verify your email address and try again.',
+                code: AUTH_ERROR_CODES.ACCOUNT_EMAIL_UNVERIFIED,
+            });
+        case 'error':
+            console.error(
+                'Error verifying user:',
+                result.error && result.error.name,
+                result.error && result.error.message
+            );
+            return res.status(500).json({ error: 'Authentication service error' });
+        default:
+            return res.status(401).json({
+                error: 'Invalid authentication token',
+                code: AUTH_ERROR_CODES.TOKEN_INVALID,
+            });
+    }
+};
+
+/**
  * Shared credential resolution for the protected route guards.
- * Returns either `{ user, source, claims }` or `null`.
+ * Returns the structured result of `resolveAuthenticatedUserDetailed()`.
  */
 const resolveRequestUser = async (req) => {
     const token = extractBearerToken(req);
-    if (!token) return null;
-    return resolveAuthenticatedUser(token);
+    if (!token) return { status: 'missing' };
+    return resolveAuthenticatedUserDetailed(token);
 };
 
 /**
@@ -16,18 +97,19 @@ const resolveRequestUser = async (req) => {
  * Responds 401 when no valid token is present.
  */
 const requireAuth = async (req, res, next) => {
+    let resolved;
     try {
-        const resolved = await resolveRequestUser(req);
-        if (!resolved) {
-            return res.status(401).json({ error: 'Authorization token required' });
-        }
-        req.user = resolved.user;
-        req.auth = { source: resolved.source, claims: resolved.claims };
-        return next();
+        resolved = await resolveRequestUser(req);
     } catch (err) {
         console.error('Error verifying user:', err.name, err.message);
-        return res.status(401).json({ error: 'Invalid or expired token' });
+        return res.status(500).json({ error: 'Authentication service error' });
     }
+    if (!resolved || resolved.status !== 'resolved') {
+        return respondAuthFailure(res, resolved);
+    }
+    req.user = resolved.user;
+    req.auth = { source: resolved.source, claims: resolved.claims };
+    return next();
 };
 
 /**
@@ -41,21 +123,22 @@ const requireAuth = async (req, res, next) => {
  * authenticated but is not an administrator.
  */
 const requireAdmin = async (req, res, next) => {
+    let resolved;
     try {
-        const resolved = await resolveRequestUser(req);
-        if (!resolved) {
-            return res.status(401).json({ error: 'Authorization token required' });
-        }
-        if (resolved.user.role !== 'Admin') {
-            return res.status(403).json({ error: 'Unauthorized: Admin access required' });
-        }
-        req.user = resolved.user;
-        req.auth = { source: resolved.source, claims: resolved.claims };
-        return next();
+        resolved = await resolveRequestUser(req);
     } catch (err) {
         console.error('Error verifying admin:', err.name, err.message);
-        return res.status(401).json({ error: 'Invalid or expired token' });
+        return res.status(500).json({ error: 'Authentication service error' });
     }
+    if (!resolved || resolved.status !== 'resolved') {
+        return respondAuthFailure(res, resolved);
+    }
+    if (resolved.user.role !== 'Admin') {
+        return res.status(403).json({ error: 'Unauthorized: Admin access required' });
+    }
+    req.user = resolved.user;
+    req.auth = { source: resolved.source, claims: resolved.claims };
+    return next();
 };
 
 /**
@@ -63,19 +146,20 @@ const requireAdmin = async (req, res, next) => {
  * Used by routes such as GET /orders/:id and DELETE /appointments/:id.
  */
 const requireOwnerOrAdmin = async (req, res, next) => {
+    let resolved;
     try {
-        const resolved = await resolveRequestUser(req);
-        if (!resolved) {
-            return res.status(401).json({ error: 'Authorization token required' });
-        }
-        req.user = resolved.user;
-        req.auth = { source: resolved.source, claims: resolved.claims };
-        req.isAdmin = resolved.user.role === 'Admin';
-        return next();
+        resolved = await resolveRequestUser(req);
     } catch (err) {
         console.error('Error verifying user:', err.name, err.message);
-        return res.status(401).json({ error: 'Invalid or expired token' });
+        return res.status(500).json({ error: 'Authentication service error' });
     }
+    if (!resolved || resolved.status !== 'resolved') {
+        return respondAuthFailure(res, resolved);
+    }
+    req.user = resolved.user;
+    req.auth = { source: resolved.source, claims: resolved.claims };
+    req.isAdmin = resolved.user.role === 'Admin';
+    return next();
 };
 
 /**
@@ -96,33 +180,47 @@ const requireOwnerOrAdmin = async (req, res, next) => {
  * the public doctor listing.
  */
 const requireDoctor = async (req, res, next) => {
+    let resolved;
     try {
-        const resolved = await resolveRequestUser(req);
-        if (!resolved) {
-            return res.status(401).json({ error: 'Authorization token required' });
-        }
-        if (resolved.user.role !== 'Doctor') {
-            return res.status(403).json({ error: 'Unauthorized: Doctor access required' });
-        }
-
-        const profile = await Doctor.findOne({ userId: resolved.user._id });
-        if (!profile) {
-            return res.status(403).json({ error: 'Doctor account is not linked to a doctor profile' });
-        }
-        if (profile.verificationStatus !== 'approved') {
-            return res.status(403).json({ error: 'Doctor account is not approved' });
-        }
-
-        req.user = resolved.user;
-        req.auth = { source: resolved.source, claims: resolved.claims };
-        req.doctorProfile = profile;
-        req.doctorId = profile._id;
-        req.doctorUserId = resolved.user._id;
-        return next();
+        resolved = await resolveRequestUser(req);
     } catch (err) {
         console.error('Error verifying doctor:', err.name, err.message);
-        return res.status(401).json({ error: 'Invalid or expired token' });
+        return res.status(500).json({ error: 'Authentication service error' });
     }
+    if (!resolved || resolved.status !== 'resolved') {
+        return respondAuthFailure(res, resolved);
+    }
+    if (resolved.user.role !== 'Doctor') {
+        return res.status(403).json({ error: 'Unauthorized: Doctor access required' });
+    }
+
+    let profile;
+    try {
+        profile = await Doctor.findOne({ userId: resolved.user._id });
+    } catch (err) {
+        console.error('Error loading the doctor profile:', err.name, err.message);
+        return res.status(500).json({ error: 'Authentication service error' });
+    }
+    if (!profile) {
+        return res.status(403).json({ error: 'Doctor account is not linked to a doctor profile' });
+    }
+    if (profile.verificationStatus !== 'approved') {
+        return res.status(403).json({ error: 'Doctor account is not approved' });
+    }
+
+    req.user = resolved.user;
+    req.auth = { source: resolved.source, claims: resolved.claims };
+    req.doctorProfile = profile;
+    req.doctorId = profile._id;
+    req.doctorUserId = resolved.user._id;
+    return next();
 };
 
-module.exports = { requireAuth, requireAdmin, requireOwnerOrAdmin, requireDoctor };
+module.exports = {
+    requireAuth,
+    requireAdmin,
+    requireOwnerOrAdmin,
+    requireDoctor,
+    AUTH_ERROR_CODES,
+    respondAuthFailure,
+};

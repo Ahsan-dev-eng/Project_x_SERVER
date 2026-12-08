@@ -18,6 +18,7 @@ const commerceRoutes = require('./routes/commerce');
 const assistantRoutes = require('./routes/assistant');
 const healthRecordsRoutes = require('./routes/healthRecords');
 const doctorRoutes = require('./routes/doctors');
+const webhookRoutes = require('./routes/webhooks');
 
 const app = express();
 const port = process.env.PORT || 3001;
@@ -56,6 +57,12 @@ app.use(helmet({
     crossOriginResourcePolicy: { policy: 'cross-origin' },
     contentSecurityPolicy: false,
 }));
+
+// The Stripe webhook has to read the ORIGINAL request body, because the
+// signature is computed over the exact bytes Stripe sent. Its router is
+// therefore mounted BEFORE the JSON body parser - every other route keeps
+// using the normal parser below.
+app.use(webhookRoutes);
 
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true, limit: '1mb' }));
@@ -146,5 +153,21 @@ if (require.main === module) {
         console.log(`Server running on http://localhost:${port}`);
     });
 }
+
+// ---------------------------------------------------------------------------
+// Background recovery jobs
+// ---------------------------------------------------------------------------
+// The scheduler is DISABLED by default. It only starts when
+// `BACKGROUND_JOBS_ENABLED` is EXACTLY "true", and it never starts in the
+// test environment. See `services/backgroundJobs.js` and
+// `scripts/runBackgroundJobs.js`.
+const { startBackgroundJobs, stopBackgroundJobs } = require('./services/backgroundJobs');
+startBackgroundJobs();
+
+const shutdown = () => {
+    stopBackgroundJobs();
+};
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
 
 module.exports = app;

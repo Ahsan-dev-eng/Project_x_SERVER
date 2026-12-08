@@ -1,7 +1,7 @@
 const express = require('express');
 
 const { Doctor, User, findUserByEmail, normalizeEmail } = require('../models');
-const { requireAuth, requireAdmin } = require('../middleware/auth');
+const { requireAuth, requireAdmin, requireDoctor } = require('../middleware/auth');
 const { writeLimiter } = require('../middleware/rateLimiter');
 const { handleCredentialUpload } = require('../middleware/upload');
 const {
@@ -11,6 +11,10 @@ const {
     doctorVerificationValidation,
     doctorApplicationValidation,
     doctorCredentialIndexValidation,
+    doctorAppointmentListValidation,
+    doctorAppointmentRangeValidation,
+    appointmentIdParamValidation,
+    doctorAvailabilityValidation,
 } = require('../middleware/validators');
 
 const {
@@ -20,6 +24,18 @@ const {
     reviewApplication,
     downloadCredential,
 } = require('../controllers/doctorApplications');
+
+const {
+    getDoctorAvailabilityConfig,
+    updateDoctorAvailabilityConfig,
+} = require('../controllers/doctorAvailability');
+
+const {
+    getDoctorProfile,
+    getDashboardOverview,
+    getDoctorAppointments,
+    getDoctorAppointment,
+} = require('../controllers/doctorDashboard');
 
 const router = express.Router();
 
@@ -265,6 +281,119 @@ router.post(
     doctorApplicationValidation,
     handleValidation,
     resubmitApplication
+);
+
+// ---------------------------------------------------------------------------
+// Doctor dashboard (Phase 2 - backend Phase 1)
+// ---------------------------------------------------------------------------
+
+/**
+ * GET /doctor/profile
+ *
+ * The authenticated doctor's own professional profile.
+ *
+ * `requireDoctor` is the ONLY gate on this route. It verifies that the caller
+ * is authenticated, that `usersInfo.role` is 'Doctor', that the account is
+ * linked to a `doctor_info` profile and that the profile's verification status
+ * is 'approved'. A pending, rejected, requires-changes or suspended doctor is
+ * therefore refused with a 403, exactly like every other doctor-only endpoint.
+ *
+ * There is NO doctor id in the path, the query string or the body. The profile
+ * is resolved from the verified token alone, so one doctor can never read
+ * another doctor's profile.
+ */
+router.get('/doctor/profile', requireDoctor, getDoctorProfile);
+
+/**
+ * GET /doctor/availability
+ *
+ * The authenticated doctor's own availability configuration.
+ *
+ * There is NO doctor id in the path, the query string or the body. The
+ * profile is resolved from the verified token alone, so one doctor can never
+ * read another doctor's availability.
+ */
+router.get('/doctor/availability', requireDoctor, getDoctorAvailabilityConfig);
+
+/**
+ * PUT /doctor/availability
+ *
+ * Updates the authenticated doctor's own availability configuration.
+ *
+ * The `requireDoctor` gate enforces that the caller is an APPROVED doctor
+ * with a linked profile. The controller refuses a payload that carries the
+ * consultation fee, the role or the verification status, and it refuses a
+ * change that would invalidate an existing Reserved or Confirmed booking.
+ */
+router.put(
+    '/doctor/availability',
+    requireDoctor,
+    writeLimiter,
+    doctorAvailabilityValidation,
+    handleValidation,
+    updateDoctorAvailabilityConfig
+);
+
+/**
+ * GET /doctor/dashboard/overview
+ *
+ * The aggregate counters of the doctor dashboard.
+ *
+ * The same `requireDoctor` gate applies. The appointments are scoped to the
+ * catalogue profile id that `appointments.doctorId` references, so the counts
+ * only ever include this doctor's own appointments.
+ *
+ * The response carries NO patient identity and NO health record - only
+ * counters.
+ */
+router.get('/doctor/dashboard/overview', requireDoctor, getDashboardOverview);
+
+/**
+ * GET /doctor/appointments
+ *
+ * The appointments belonging to the authenticated doctor.
+ *
+ * The `requireDoctor` gate applies, and the controller scopes the query to
+ * `req.doctorId` - the catalogue profile id that `appointments.doctorId`
+ * references. A doctor id in the query string is never read, so one doctor
+ * can never list another doctor's appointments.
+ *
+ * Query parameters (all validated):
+ *   page      - 1-based page number
+ *   limit     - page size, capped at 100
+ *   status    - one of the statuses the application writes ('Pending', 'Paid')
+ *   startDate - inclusive `YYYY-MM-DD` lower bound
+ *   endDate   - inclusive `YYYY-MM-DD` upper bound
+ *   sort      - 'date_asc' (default) or 'date_desc'
+ *
+ * This endpoint is READ ONLY. The application has no doctor-facing status
+ * mutation, so nothing here can change an appointment.
+ */
+router.get(
+    '/doctor/appointments',
+    requireDoctor,
+    doctorAppointmentListValidation,
+    doctorAppointmentRangeValidation,
+    handleValidation,
+    getDoctorAppointments
+);
+
+/**
+ * GET /doctor/appointments/:id
+ *
+ * A single appointment of the authenticated doctor.
+ *
+ * The lookup is scoped to `req.doctorId`, so an appointment belonging to
+ * another doctor answers with the SAME 404 as an id that does not exist. The
+ * endpoint therefore cannot be used to discover another doctor's appointment
+ * ids. A malformed id is rejected with a 400 before the database is touched.
+ */
+router.get(
+    '/doctor/appointments/:id',
+    requireDoctor,
+    appointmentIdParamValidation,
+    handleValidation,
+    getDoctorAppointment
 );
 
 module.exports = router;

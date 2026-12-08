@@ -119,6 +119,39 @@ const getPatientConsent = async (req, res) => {
 };
 
 /**
+ * The response fields of every record category.
+ *
+ * The projection is EXPLICIT, so the MongoDB bookkeeping fields (`__v` and
+ * the soft-delete marker) can never leak into a doctor facing response, the
+ * record's owner is never repeated on every row, and a column added to a
+ * collection later cannot appear in the response by accident.
+ *
+ * The `documents` projection deliberately omits the storage key and the
+ * storage provider: the bytes are only ever reachable through the
+ * authenticated download endpoint.
+ */
+const SCOPE_PROJECTIONS = {
+    profile: '_id fullName dateOfBirth bloodGroup gender heightCm weightKg '
+        + 'emergencyContactName emergencyContactPhone address chronicConditions '
+        + 'createdAt updatedAt',
+    history: '_id condition diagnosedOn status treatingDoctor notes createdAt updatedAt',
+    allergies: '_id allergen reaction severity reportedOn notes createdAt updatedAt',
+    documents: '_id title category fileName mimeType size uploadedAt',
+    prescriptions: '_id medicine dosage frequency duration prescribedBy prescribedOn '
+        + 'status notes source createdAt updatedAt',
+    consultations: '_id doctor specialty consultationDate reason diagnosis notes '
+        + 'nextAppointment source createdAt updatedAt',
+};
+
+/** `YYYY-MM-DD` for a date value, or null when there is none. */
+const formatDateOnly = (value) => {
+    if (!value) return null;
+    const date = value instanceof Date ? value : new Date(value);
+    if (Number.isNaN(date.getTime())) return null;
+    return date.toISOString().slice(0, 10);
+};
+
+/**
  * GET /health-records/doctor/patients/:patientId/records?scope=history
  *
  * The scope has already been verified against the consent grant by the
@@ -134,42 +167,63 @@ const getScopedRecords = async (req, res) => {
 
         switch (scope) {
             case 'profile': {
-                const profile = await HealthProfile.findOne({ patientId }).lean();
-                payload = profile ? [profile] : [];
-                if (profile) {
-                    payload = [{
-                        ...profile,
-                        dateOfBirth: profile.dateOfBirth
-                            ? new Date(profile.dateOfBirth).toISOString().slice(0, 10)
-                            : null,
-                    }];
-                }
+                const profile = await HealthProfile.findOne({ patientId })
+                    .select(SCOPE_PROJECTIONS.profile)
+                    .lean();
+                payload = profile
+                    ? [{
+                        _id: profile._id,
+                        fullName: profile.fullName || '',
+                        dateOfBirth: formatDateOnly(profile.dateOfBirth),
+                        bloodGroup: profile.bloodGroup || '',
+                        gender: profile.gender || '',
+                        heightCm: profile.heightCm === undefined ? null : profile.heightCm,
+                        weightKg: profile.weightKg === undefined ? null : profile.weightKg,
+                        emergencyContactName: profile.emergencyContactName || '',
+                        emergencyContactPhone: profile.emergencyContactPhone || '',
+                        address: profile.address || '',
+                        chronicConditions: profile.chronicConditions || '',
+                        createdAt: profile.createdAt,
+                        updatedAt: profile.updatedAt,
+                    }]
+                    : [];
                 break;
             }
             case 'history': {
-                payload = await MedicalHistory.find({ patientId, deletedAt: null })
+                const records = await MedicalHistory.find({ patientId, deletedAt: null })
+                    .select(SCOPE_PROJECTIONS.history)
                     .sort({ diagnosedOn: -1 }).lean();
-                payload = payload.map((record) => ({
-                    ...record,
-                    diagnosedOn: record.diagnosedOn
-                        ? new Date(record.diagnosedOn).toISOString().slice(0, 10)
-                        : null,
+                payload = records.map((record) => ({
+                    _id: record._id,
+                    condition: record.condition || '',
+                    diagnosedOn: formatDateOnly(record.diagnosedOn),
+                    status: record.status || '',
+                    treatingDoctor: record.treatingDoctor || '',
+                    notes: record.notes || '',
+                    createdAt: record.createdAt,
+                    updatedAt: record.updatedAt,
                 }));
                 break;
             }
             case 'allergies': {
-                payload = await Allergy.find({ patientId, deletedAt: null })
+                const records = await Allergy.find({ patientId, deletedAt: null })
+                    .select(SCOPE_PROJECTIONS.allergies)
                     .sort({ reportedOn: -1 }).lean();
-                payload = payload.map((record) => ({
-                    ...record,
-                    reportedOn: record.reportedOn
-                        ? new Date(record.reportedOn).toISOString().slice(0, 10)
-                        : null,
+                payload = records.map((record) => ({
+                    _id: record._id,
+                    allergen: record.allergen || '',
+                    reaction: record.reaction || '',
+                    severity: record.severity || '',
+                    reportedOn: formatDateOnly(record.reportedOn),
+                    notes: record.notes || '',
+                    createdAt: record.createdAt,
+                    updatedAt: record.updatedAt,
                 }));
                 break;
             }
             case 'documents': {
                 const documents = await MedicalDocument.find({ patientId, deletedAt: null })
+                    .select(SCOPE_PROJECTIONS.documents)
                     .sort({ uploadedAt: -1 }).lean();
                 // The storage key is never exposed - only metadata.
                 payload = documents.map((doc) => ({
@@ -185,26 +239,40 @@ const getScopedRecords = async (req, res) => {
             }
             case 'prescriptions': {
                 const records = await Prescription.find({ patientId, deletedAt: null })
+                    .select(SCOPE_PROJECTIONS.prescriptions)
                     .sort({ prescribedOn: -1 }).lean();
                 payload = records.map((record) => ({
-                    ...record,
-                    prescribedOn: record.prescribedOn
-                        ? new Date(record.prescribedOn).toISOString().slice(0, 10)
-                        : null,
+                    _id: record._id,
+                    medicine: record.medicine || '',
+                    dosage: record.dosage || '',
+                    frequency: record.frequency || '',
+                    duration: record.duration || '',
+                    prescribedBy: record.prescribedBy || '',
+                    prescribedOn: formatDateOnly(record.prescribedOn),
+                    status: record.status || '',
+                    notes: record.notes || '',
+                    source: record.source || '',
+                    createdAt: record.createdAt,
+                    updatedAt: record.updatedAt,
                 }));
                 break;
             }
             case 'consultations': {
                 const records = await Consultation.find({ patientId, deletedAt: null })
+                    .select(SCOPE_PROJECTIONS.consultations)
                     .sort({ consultationDate: -1 }).lean();
                 payload = records.map((record) => ({
-                    ...record,
-                    consultationDate: record.consultationDate
-                        ? new Date(record.consultationDate).toISOString().slice(0, 10)
-                        : null,
-                    nextAppointment: record.nextAppointment
-                        ? new Date(record.nextAppointment).toISOString().slice(0, 10)
-                        : null,
+                    _id: record._id,
+                    doctor: record.doctor || '',
+                    specialty: record.specialty || '',
+                    consultationDate: formatDateOnly(record.consultationDate),
+                    reason: record.reason || '',
+                    diagnosis: record.diagnosis || '',
+                    notes: record.notes || '',
+                    nextAppointment: formatDateOnly(record.nextAppointment),
+                    source: record.source || '',
+                    createdAt: record.createdAt,
+                    updatedAt: record.updatedAt,
                 }));
                 break;
             }

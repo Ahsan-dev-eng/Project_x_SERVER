@@ -2,7 +2,7 @@ const express = require('express');
 const mongoose = require('mongoose');
 
 const { Appointment, Doctor, publicDoctorFilter } = require('../models');
-const { requireAuth, requireAdmin, requireOwnerOrAdmin } = require('../middleware/auth');
+const { requireAuth, requireAdmin, requireOwnerOrAdmin, requireDoctor } = require('../middleware/auth');
 const { bookingLimiter, writeLimiter } = require('../middleware/rateLimiter');
 const {
     handleValidation,
@@ -10,46 +10,46 @@ const {
     appointmentCreateValidation,
     appointmentUpdateValidation,
 } = require('../middleware/validators');
+const {
+    appointmentPayload,
+    getDoctorAvailability,
+    createAppointment,
+    cancelAppointmentByOwner,
+    completeAppointmentByOwner,
+} = require('../controllers/appointments');
 
 const router = express.Router();
 
 /**
- * POST /appointments - book a slot.
+ * GET /appointments/availability/:doctorId
+ *
+ * The patient-facing availability of a VERIFIED doctor.
+ *
+ * It is registered here - and not in the catalogue router - because it is
+ * part of the appointment booking flow. The pre-existing catalogue route
+ * `GET /doctors/:doctorId/availability` keeps working unchanged, so the
+ * existing frontend contract is not affected.
  */
-router.post('/appointments', requireAuth, bookingLimiter, appointmentCreateValidation, handleValidation, async (req, res) => {
-    const { doctorId, userEmail, date, time } = req.body;
-    try {
-        if (userEmail !== req.user.email && req.user.role !== 'Admin') {
-            return res.status(403).json({ error: 'Unauthorized to book for this email' });
-        }
+router.get('/appointments/availability/:doctorId', getDoctorAvailability);
 
-        const doctor = await Doctor.findOne({
-            _id: doctorId,
-            ...publicDoctorFilter(),
-        });
-        if (!doctor) {
-            return res.status(404).json({ error: 'Doctor not found' });
-        }
-
-        // Check for existing appointment with same doctor, date, and time
-        const existingAppointment = await Appointment.findOne({
-            doctorId,
-            date: new Date(date),
-            time,
-        });
-        if (existingAppointment) {
-            return res.status(400).json({ error: 'This time slot is already booked. Please choose another time.' });
-        }
-
-        const appointment = new Appointment({ doctorId, userEmail, date, time });
-        await appointment.save();
-        console.log(`Created appointment for doctor ID: ${doctorId}, user: ${userEmail}`);
-        return res.json({ insertedId: appointment._id });
-    } catch (err) {
-        console.error('Error creating appointment:', err);
-        return res.status(500).json({ error: 'Error creating appointment' });
-    }
-});
+/**
+ * POST /appointments - book a slot.
+ *
+ * The booking ALWAYS goes through Stripe: there is no cash-on-delivery
+ * branch. The appointment starts as `Reserved` with a `pending` payment and
+ * is only confirmed by a VERIFIED Stripe webhook.
+ *
+ * The client supplied fee, total, payment status, appointment status,
+ * capacity and slot availability are never authoritative.
+ */
+router.post(
+    '/appointments',
+    requireAuth,
+    bookingLimiter,
+    appointmentCreateValidation,
+    handleValidation,
+    createAppointment
+);
 
 /** GET /appointments - every appointment. Admin only. */
 router.get('/appointments', requireAdmin, paginationValidation, handleValidation, async (req, res) => {
@@ -93,7 +93,7 @@ router.get('/appointments/:id', requireOwnerOrAdmin, async (req, res, next) => {
         if (!req.isAdmin && appointment.userEmail !== req.user.email) {
             return res.status(403).json({ error: 'Unauthorized to access this appointment' });
         }
-        return res.json(appointment);
+        return res.json(appointmentPayload(appointment));
     } catch (err) {
         console.error('Error fetching appointment:', err);
         return res.status(500).json({ error: 'Error fetching appointment' });
@@ -110,7 +110,7 @@ router.get('/appointments/:userEmail', requireOwnerOrAdmin, async (req, res) => 
         const appointments = await Appointment.find({ userEmail })
             .populate('doctorId', 'name consultation_fee');
         console.log(`Fetched ${appointments.length} appointments for ${userEmail}`);
-        return res.json(appointments);
+        return res.json(appointments.map((item) => appointmentPayload(item)));
     } catch (err) {
         console.error('Error fetching appointments:', err);
         return res.status(500).json({ error: 'Error fetching appointments' });
@@ -154,7 +154,21 @@ router.put('/appointments/:id', requireOwnerOrAdmin, bookingLimiter, appointment
     }
 });
 
-/** PUT /appointments/:id/pay - mark an appointment as paid. Owner or admin only. */
+/**
+ * PUT /appointments/:id/pay - mark an appointment as paid. Owner or admin only.
+ *
+ * MOCK PAYMENT IS RETIRED FOR CANONICAL APPOINTMENTS
+ * --------------------------------------------------
+ * A canonical appointment can only be paid through Stripe, and only a
+ * VERIFIED Stripe webhook can mark it paid. This endpoint therefore REFUSES
+ * a canonical appointment - it can never be used to bypass the Stripe
+ * verification.
+ *
+ * A LEGACY appointment (one without an `appointmentStatus`) keeps its
+ * historical behaviour: the legacy `status` field is written. That legacy
+ * field is NOT proof of a verified payment - it never changes the canonical
+ * `paymentStatus` and it never confirms an appointment.
+ */
 router.put('/appointments/:id/pay', requireOwnerOrAdmin, bookingLimiter, appointmentUpdateValidation, handleValidation, async (req, res) => {
     try {
         const appointment = await Appointment.findById(req.params.id);
@@ -164,6 +178,15 @@ router.put('/appointments/:id/pay', requireOwnerOrAdmin, bookingLimiter, appoint
         if (!req.isAdmin && appointment.userEmail !== req.user.email) {
             return res.status(403).json({ error: 'Unauthorized to pay for this appointment' });
         }
+
+        // A canonical appointment is NEVER marked paid by a client request.
+        if (appointment.appointmentStatus) {
+            return res.status(409).json({
+                error: 'This appointment can only be paid through Stripe.',
+                code: 'appointment/stripe-only-payment',
+            });
+        }
+
         if (appointment.status === 'Paid') {
             return res.status(400).json({ error: 'Appointment already paid' });
         }
@@ -172,7 +195,7 @@ router.put('/appointments/:id/pay', requireOwnerOrAdmin, bookingLimiter, appoint
             { status: 'Paid' },
             { new: true }
         );
-        console.log(`Marked appointment ID: ${req.params.id} as Paid`);
+        console.log(`Marked legacy appointment ID: ${req.params.id} as Paid`);
         return res.json({ modifiedCount: updatedAppointment ? 1 : 0 });
     } catch (err) {
         console.error('Error paying for appointment:', err);
@@ -181,8 +204,43 @@ router.put('/appointments/:id/pay', requireOwnerOrAdmin, bookingLimiter, appoint
 });
 
 /**
+ * PUT /appointments/:id/cancel - cancel an appointment.
+ *
+ * The owner is the authenticated patient, the doctor of the appointment or an
+ * administrator. The transition is guarded and releases the capacity exactly
+ * once. A canonical appointment is NEVER hard-deleted.
+ */
+router.put(
+    '/appointments/:id/cancel',
+    requireOwnerOrAdmin,
+    bookingLimiter,
+    appointmentUpdateValidation,
+    handleValidation,
+    cancelAppointmentByOwner
+);
+
+/**
+ * PUT /appointments/:id/complete - mark a confirmed appointment as completed.
+ *
+ * Only the doctor of the appointment or an administrator can do this. A
+ * completed appointment keeps consuming the daily capacity.
+ */
+router.put(
+    '/appointments/:id/complete',
+    requireDoctor,
+    bookingLimiter,
+    appointmentUpdateValidation,
+    handleValidation,
+    completeAppointmentByOwner
+);
+
+/**
  * DELETE /appointments/:id - cancel an appointment. Owner or admin only.
  * DELETE /appointment/:id is kept as an alias for backwards compatibility.
+ *
+ * A CANONICAL appointment is NOT hard-deleted: it is cancelled through the
+ * guarded lifecycle transition, so its history and its capacity accounting
+ * stay intact. A LEGACY appointment keeps the historical hard delete.
  */
 const deleteAppointment = async (req, res) => {
     const { id } = req.params;
@@ -197,8 +255,14 @@ const deleteAppointment = async (req, res) => {
         if (!req.isAdmin && appointment.userEmail !== req.user.email) {
             return res.status(403).json({ error: 'Unauthorized to cancel this appointment' });
         }
+
+        // A canonical appointment is cancelled, never deleted.
+        if (appointment.appointmentStatus) {
+            return cancelAppointmentByOwner(req, res);
+        }
+
         const result = await Appointment.deleteOne({ _id: id });
-        console.log(`Deleted appointment ID: ${id}`);
+        console.log(`Deleted legacy appointment ID: ${id}`);
         return res.json({ deletedCount: result.deletedCount });
     } catch (err) {
         console.error('Error deleting appointment:', err);

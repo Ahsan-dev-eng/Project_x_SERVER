@@ -45,6 +45,9 @@ const models = require(path.join(root, 'models'));
     'Prescription', 'Consultation', 'ConsentGrant', 'AccessAuditLog',
     // Module 4 - doctor self-registration
     'AdminAccessAuditLog',
+    // MediMart 2.0 - Phase 5
+    'DoctorDayCapacity', 'WebhookEvent', 'RefundAttempt',
+    'InventoryAuditLog', 'CleanupAuditLog',
 ].forEach((name) => {
     if (!models[name]) problems.push(`models.${name} is undefined`);
 });
@@ -52,6 +55,17 @@ requireFunction('models', models.normalizeEmail, 'normalizeEmail');
 requireFunction('models', models.findUserByEmail, 'findUserByEmail');
 requireFunction('models', models.normalizeLicenseNumber, 'normalizeLicenseNumber');
 requireFunction('models', models.publicDoctorFilter, 'publicDoctorFilter');
+requireFunction('models', models.isNonNegativeInteger, 'isNonNegativeInteger');
+requireFunction('models', models.isPositiveInteger, 'isPositiveInteger');
+requireFunction('models', models.isValidTimeZone, 'isValidTimeZone');
+requireFunction('models', models.isClockTime, 'isClockTime');
+requireFunction('models', models.newCartLineId, 'newCartLineId');
+['APPOINTMENT_LIFECYCLE_STATUSES', 'APPOINTMENT_PAYMENT_STATUSES',
+    'APPOINTMENT_CANCELLATION_STATUSES'].forEach((name) => {
+    if (!Array.isArray(models[name]) || !models[name].length) {
+        problems.push(`models.${name} is not a non-empty array`);
+    }
+});
 if (!Array.isArray(models.CONSENT_SCOPES) || !models.CONSENT_SCOPES.length) {
     problems.push('models.CONSENT_SCOPES is not a non-empty array');
 }
@@ -102,6 +116,7 @@ const validators = require(path.join(root, 'middleware', 'validators'));
 // Exports that are middleware helpers rather than express-validator chains.
 const VALIDATOR_HELPERS = [
     'handleValidation', 'isValidObjectId', 'sanitizeEmail', 'rejectUnknownFields',
+    'doctorAppointmentRangeValidation',
 ];
 VALIDATOR_HELPERS.forEach((name) => {
     requireFunction('middleware/validators', validators[name], name);
@@ -112,7 +127,7 @@ Object.keys(validators).forEach((name) => {
 });
 
 // --- controllers ----------------------------------------------------------
-const controllerFiles = ['healthRecords', 'consent', 'doctorRecords', 'doctorApplications'];
+const controllerFiles = ['healthRecords', 'consent', 'doctorRecords', 'doctorApplications', 'doctorDashboard', 'appointments', 'doctorAvailability'];
 controllerFiles.forEach((name) => {
     const controller = require(path.join(root, 'controllers', name));
     if (!controller || typeof controller !== 'object') {
@@ -125,6 +140,15 @@ controllerFiles.forEach((name) => {
 });
 
 // --- services -------------------------------------------------------------
+const userResolution = require(path.join(root, 'services', 'userResolution'));
+requireFunction('services/userResolution', userResolution.resolveUserForFirebaseIdentity, 'resolveUserForFirebaseIdentity');
+if (!userResolution.RESOLUTION_STATUS || typeof userResolution.RESOLUTION_STATUS !== 'object') {
+    problems.push('services/userResolution.RESOLUTION_STATUS is not an object');
+}
+if (!userResolution.CONFLICT_REASON || typeof userResolution.CONFLICT_REASON !== 'object') {
+    problems.push('services/userResolution.CONFLICT_REASON is not an object');
+}
+
 const documentService = require(path.join(root, 'services', 'documentService'));
 [
     'uploadDocument', 'getDocumentReadStream', 'deleteDocument', 'verifyDocumentExists',
@@ -134,7 +158,188 @@ const documentService = require(path.join(root, 'services', 'documentService'));
     requireFunction('services/documentService', documentService[name], name);
 });
 
+// --- MediMart 2.0 - Phase 5 services ----------------------------------------
+const money = require(path.join(root, 'services', 'money'));
+requireFunction('services/money', money.toCents, 'toCents');
+requireFunction('services/money', money.multiplyCents, 'multiplyCents');
+requireFunction('services/money', money.sumCents, 'sumCents');
+requireFunction('services/money', money.formatCents, 'formatCents');
+if (!Number.isInteger(money.MAX_DECIMAL_PLACES) || money.MAX_DECIMAL_PLACES < 1) {
+    problems.push('services/money.MAX_DECIMAL_PLACES is not a positive integer');
+}
+if (money.CURRENCY !== 'usd') {
+    problems.push('services/money.CURRENCY is not "usd"');
+}
+
+const transactionService = require(path.join(root, 'services', 'transaction'));
+requireFunction('services/transaction', transactionService.runInTransaction, 'runInTransaction');
+requireFunction('services/transaction', transactionService.isTransactionUnsupportedError, 'isTransactionUnsupportedError');
+requireFunction('services/transaction', transactionService.isRetryableTransactionError, 'isRetryableTransactionError');
+
+const inventoryService = require(path.join(root, 'services', 'inventory'));
+requireFunction('services/inventory', inventoryService.reserveMedicineStock, 'reserveMedicineStock');
+requireFunction('services/inventory', inventoryService.releaseMedicineStock, 'releaseMedicineStock');
+requireFunction('services/inventory', inventoryService.reserveOrderStock, 'reserveOrderStock');
+requireFunction('services/inventory', inventoryService.releaseOrderStock, 'releaseOrderStock');
+
+const cartCleanupService = require(path.join(root, 'services', 'cartCleanup'));
+[
+    'buildWorkerClaimFilter', 'buildWorkerClaimUpdate', 'claimOrderForCleanup',
+    'runCleanupTransaction', 'cleanupOrderCart', 'recoverOrderCleanup',
+    'exhaustSpentCleanups', 'runCartCleanupSweep',
+].forEach((name) => {
+    requireFunction('services/cartCleanup', cartCleanupService[name], name);
+});
+if (!Number.isInteger(cartCleanupService.MAX_CLEANUP_ATTEMPTS)
+    || cartCleanupService.MAX_CLEANUP_ATTEMPTS < 1) {
+    problems.push('services/cartCleanup.MAX_CLEANUP_ATTEMPTS is not a positive integer');
+}
+
+const orderService = require(path.join(root, 'services', 'orderService'));
+[
+    'isValidIdempotencyKey', 'buildPayloadFingerprint', 'normalizeCartLines',
+    'priceOrderLines', 'placeCodOrder', 'markCodOrderPaid',
+    'updateOrderFulfillment', 'cancelCodOrder',
+].forEach((name) => {
+    requireFunction('services/orderService', orderService[name], name);
+});
+
+const stripeClientService = require(path.join(root, 'services', 'stripeClient'));
+[
+    'readStripeConfig', 'getStripeClient', 'getStripeWebhookSecret',
+    'constructStripeEvent', 'resetStripeClient',
+].forEach((name) => {
+    requireFunction('services/stripeClient', stripeClientService[name], name);
+});
+
+const stripeOrderService = require(path.join(root, 'services', 'stripeOrderService'));
+[
+    'checkoutIdempotencyKey', 'refundIdempotencyKey', 'buildSessionMetadata',
+    'buildSessionLineItems', 'buildCheckoutSessionRequest', 'createPendingStripeOrder',
+    'compensateFailedStripeOrder', 'ensureCheckoutSession', 'placeStripeOrder',
+    'expireStripeReservation', 'expireStaleStripeReservations',
+].forEach((name) => {
+    requireFunction('services/stripeOrderService', stripeOrderService[name], name);
+});
+
+const stripePaymentService = require(path.join(root, 'services', 'stripePayment'));
+[
+    'checkoutIdempotencyKey', 'refundIdempotencyKey', 'validateSessionAgainstOrder',
+    'validateReconciliationSession', 'applyVerifiedPayment',
+    'applySuccessfulPaymentTransition', 'applyLatePaymentState',
+    'recordLatePaymentRefund', 'releaseFailedPayment',
+].forEach((name) => {
+    requireFunction('services/stripePayment', stripePaymentService[name], name);
+});
+
+const stripeReconciliationService = require(path.join(root, 'services', 'stripeReconciliation'));
+[
+    'createLeaseToken', 'claimOrderForReconciliation', 'finishReconciliation',
+    'buildRetryableState', 'recoverCheckoutSession', 'resolveCheckoutSession',
+    'persistRecoveredSessionId', 'releaseExpiredReservation', 'applyReconciledPayment',
+    'decideSessionOutcome', 'reconcileOrder', 'reconcileStripeReservation',
+    'reconcileStaleStripeReservations',
+].forEach((name) => {
+    requireFunction('services/stripeReconciliation', stripeReconciliationService[name], name);
+});
+if (!stripeReconciliationService.RECONCILIATION_OUTCOMES
+    || !stripeReconciliationService.RECONCILIATION_ERROR_CODES) {
+    problems.push('services/stripeReconciliation is missing its outcome or error constants');
+}
+
+const stripeWebhookService = require(path.join(root, 'services', 'stripeWebhookService'));
+[
+    'validateSessionAgainstOrder', 'applySuccessfulPayment', 'releaseFailedPayment',
+    'recordLatePaymentRefund', 'processStripeEvent',
+].forEach((name) => {
+    requireFunction('services/stripeWebhookService', stripeWebhookService[name], name);
+});
+if (!Array.isArray(stripeWebhookService.SUPPORTED_EVENT_TYPES)
+    || !stripeWebhookService.SUPPORTED_EVENT_TYPES.length) {
+    problems.push('services/stripeWebhookService.SUPPORTED_EVENT_TYPES is not a non-empty array');
+}
+
+const refundService = require(path.join(root, 'services', 'refundService'));
+requireFunction('services/refundService', refundService.executeRefundAttempt, 'executeRefundAttempt');
+requireFunction('services/refundService', refundService.processPendingRefunds, 'processPendingRefunds');
+
+const backgroundJobs = require(path.join(root, 'services', 'backgroundJobs'));
+[
+    'runJob', 'runBackgroundJobsOnce', 'isBackgroundJobsEnabled',
+    'getBackgroundJobsIntervalMs', 'getBackgroundJobsBatchSize',
+    'startBackgroundJobs', 'stopBackgroundJobs',
+].forEach((name) => {
+    requireFunction('services/backgroundJobs', backgroundJobs[name], name);
+});
+if (!Array.isArray(backgroundJobs.JOB_NAMES) || !backgroundJobs.JOB_NAMES.length) {
+    problems.push('services/backgroundJobs.JOB_NAMES is not a non-empty array');
+}
+
+// --- MediMart 2.0 - Phase 5 appointment modules --------------------------------
+const appointmentTimezone = require(path.join(root, 'services', 'appointmentTimezone'));
+[
+    'isValidLocalDateKey', 'isValidLocalTime', 'parseDateKey', 'parseClockTime',
+    'formatClockTime', 'getZoneOffsetMinutes', 'getLocalParts',
+    'getWeekdayForDateKey', 'getTodayDateKey', 'addDaysToDateKey',
+    'getPossibleInstants', 'resolveLocalTime', 'isAmbiguousLocalTime',
+    'isNonexistentLocalTime',
+].forEach((name) => {
+    requireFunction('services/appointmentTimezone', appointmentTimezone[name], name);
+});
+
+const appointmentAvailability = require(path.join(root, 'services', 'appointmentAvailability'));
+[
+    'getDoctorTimeZone', 'getSlotDurationMinutes', 'getDailyCapacity',
+    'getWeeklySchedule', 'getIntervalsForDateKey', 'generateSlotsForDateKey',
+    'buildDateRange', 'getOccupiedTimes', 'getDayCapacityUsage', 'buildAvailability',
+].forEach((name) => {
+    requireFunction('services/appointmentAvailability', appointmentAvailability[name], name);
+});
+if (!Number.isInteger(appointmentAvailability.MAX_DAILY_CAPACITY)
+    || appointmentAvailability.MAX_DAILY_CAPACITY !== 20) {
+    problems.push('services/appointmentAvailability.MAX_DAILY_CAPACITY is not 20');
+}
+
+const appointmentCapacity = require(path.join(root, 'services', 'appointmentCapacity'));
+[
+    'isDuplicateKeyError', 'resolveCapacity', 'ensureCapacityDocument',
+    'claimCapacityUnit', 'releaseCapacityUnit', 'getCapacityState',
+].forEach((name) => {
+    requireFunction('services/appointmentCapacity', appointmentCapacity[name], name);
+});
+
+const appointmentService = require(path.join(root, 'services', 'appointmentService'));
+[
+    'isValidIdempotencyKey', 'buildPayloadFingerprint',
+    'resolveConsultationFeeCents', 'loadBookableDoctor', 'resolveRequestedSlot',
+    'findBookingByIdempotencyKey', 'reserveAppointmentSlot',
+    'compensateFailedBooking', 'buildSessionMetadata',
+    'buildCheckoutSessionRequest', 'ensureCheckoutSession', 'bookAppointment',
+].forEach((name) => {
+    requireFunction('services/appointmentService', appointmentService[name], name);
+});
+
+const appointmentPayment = require(path.join(root, 'services', 'appointmentPayment'));
+[
+    'validateSessionAgainstAppointment', 'refundIdempotencyKey',
+    'recordLatePaymentRefund', 'releaseFailedPayment',
+    'applySuccessfulPaymentTransition',
+].forEach((name) => {
+    requireFunction('services/appointmentPayment', appointmentPayment[name], name);
+});
+
+const appointmentReconciliation = require(path.join(root, 'services', 'appointmentReconciliation'));
+[
+    'createLeaseToken', 'claimAppointmentForReconciliation', 'finishReconciliation',
+    'buildRetryableState', 'recoverCheckoutSession', 'resolveCheckoutSession',
+    'persistRecoveredSessionId', 'releaseExpiredReservation', 'applyReconciledPayment',
+    'decideSessionOutcome', 'reconcileAppointment', 'reconcileStaleAppointments',
+].forEach((name) => {
+    requireFunction('services/appointmentReconciliation', appointmentReconciliation[name], name);
+});
+
 // --- services/doctorCredentialService --------------------------------------
+
 const doctorCredentialService = require(path.join(root, 'services', 'doctorCredentialService'));
 [
     'buildCredentialStorageKey', 'validateCredentialPath', 'uploadCredential',
