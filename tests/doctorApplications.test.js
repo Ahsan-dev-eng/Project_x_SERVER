@@ -536,6 +536,91 @@ describe('Admin review and atomic approval', () => {
     });
 });
 
+/**
+ * The lifecycle rules that connect an ADMIN TRANSITION to the DOCTOR-ONLY
+ * endpoints:
+ *
+ *   - an applicant that was never approved keeps the ordinary 'User' role and
+ *     is therefore refused by every Doctor-only endpoint,
+ *   - a PREVIOUSLY APPROVED doctor keeps the 'Doctor' role when it is
+ *     suspended - the access is blocked through the CURRENT profile
+ *     verification status, not through a role demotion,
+ *   - the administrator reinstates a suspended doctor through the EXISTING
+ *     review transition, and the doctor regains the access on its NEXT
+ *     request (the guard re-reads the current database state every time).
+ */
+describe('Doctor lifecycle - access after an admin transition', () => {
+    test('a rejected applicant with role User is refused by a Doctor-only endpoint', async () => {
+        const { user, token } = await createApplication({
+            email: 'lifecycle-rejected@example.com',
+            verificationStatus: 'rejected',
+        });
+
+        // The lifecycle premise: an applicant that was never approved keeps the
+        // ordinary 'User' role - it never gains the Doctor role.
+        expect(user.role).toBe('User');
+
+        const response = await asUser(app, token).get('/doctor/profile');
+
+        expect(response.status).toBe(403);
+        expect(response.body.error).toMatch(/Doctor access required/i);
+    });
+
+    test('a suspended doctor loses the access and a reinstated doctor regains it', async () => {
+        const { user, profile, token } = await createApplication({
+            email: 'lifecycle-reinstate@example.com',
+        });
+        const admin = await createAdmin();
+
+        // --- the administrator approves the application --------------------
+        const approved = await asUser(app, admin.token)
+            .patch(`/admin/doctors/${profile._id}/verify`)
+            .send({ status: 'approved' });
+        expect(approved.status).toBe(200);
+        expect(approved.body.verificationStatus).toBe('approved');
+        expect(approved.body.accountRole).toBe('Doctor');
+
+        const allowed = await asUser(app, token).get('/doctor/profile');
+        expect(allowed.status).toBe(200);
+        expect(allowed.body.verificationStatus).toBe('approved');
+
+        // --- the administrator suspends the doctor ------------------------
+        const suspended = await asUser(app, admin.token)
+            .patch(`/admin/doctors/${profile._id}/verify`)
+            .send({ status: 'suspended' });
+        expect(suspended.status).toBe(200);
+        expect(suspended.body.verificationStatus).toBe('suspended');
+
+        // A previously approved doctor KEEPS the Doctor role. The access is
+        // blocked through the CURRENT profile verification status.
+        const suspendedAccount = await User.findById(user._id).lean();
+        expect(suspendedAccount.role).toBe('Doctor');
+
+        const blocked = await asUser(app, token).get('/doctor/profile');
+        expect(blocked.status).toBe(403);
+        expect(blocked.body.error).toMatch(/not approved/i);
+
+        // --- the administrator reinstates the doctor ----------------------
+        // The EXISTING review transition is the supported way back - no new
+        // state and no new endpoint.
+        const reinstated = await asUser(app, admin.token)
+            .patch(`/admin/doctors/${profile._id}/verify`)
+            .send({ status: 'approved' });
+        expect(reinstated.status).toBe(200);
+        expect(reinstated.body.verificationStatus).toBe('approved');
+        expect(reinstated.body.accountRole).toBe('Doctor');
+
+        // The NEXT request reads the current database state, so the access is
+        // restored without a new token and without a new profile.
+        const restored = await asUser(app, token).get('/doctor/profile');
+        expect(restored.status).toBe(200);
+        expect(restored.body.verificationStatus).toBe('approved');
+
+        const restoredAccount = await User.findById(user._id).lean();
+        expect(restoredAccount.role).toBe('Doctor');
+    });
+});
+
 describe('Admin credential review', () => {
     test('an admin can download a credential and it is audited', async () => {
         const { user, token } = await createApplicant();

@@ -2,7 +2,7 @@ const express = require('express');
 const mongoose = require('mongoose');
 
 const { Appointment, Doctor, publicDoctorFilter } = require('../models');
-const { requireAuth, requireAdmin, requireOwnerOrAdmin, requireDoctor } = require('../middleware/auth');
+const { requireAuth, requirePatient, requireAdmin, requireOwnerOrAdmin, requireDoctor } = require('../middleware/auth');
 const { bookingLimiter, writeLimiter } = require('../middleware/rateLimiter');
 const {
     handleValidation,
@@ -45,6 +45,7 @@ router.get('/appointments/availability/:doctorId', getDoctorAvailability);
 router.post(
     '/appointments',
     requireAuth,
+    requirePatient,
     bookingLimiter,
     appointmentCreateValidation,
     handleValidation,

@@ -35,7 +35,13 @@ beforeAll(async () => {
         // start-up time low on Windows.
         replSet: { count: 1, storageEngine: 'wiredTiger' },
         // Starting mongod on Windows can take longer than the 10s default.
-        instance: { launchTimeout: 120000 },
+        //
+        // `MongoMemoryReplSet` reads the per-instance options from the
+        // `instanceOpts` ARRAY. The older `instance:` key is ignored by
+        // mongodb-memory-server v11, which silently fell back to the 10
+        // second default and made every suite fail with
+        // "Instance failed to start within 10000ms" on a cold start.
+        instanceOpts: [{ launchTimeout: 120000 }],
     });
     // Restore the real connector (stubbed in setupEnv.js) and connect to the
     // in-memory server.

@@ -3,7 +3,7 @@ const mongoose = require('mongoose');
 const crypto = require('crypto');
 
 const { Order, Cart, User } = require('../models');
-const { requireAuth, requireAdmin, requireOwnerOrAdmin } = require('../middleware/auth');
+const { requireAuth, requirePatient, requireAdmin, requireOwnerOrAdmin } = require('../middleware/auth');
 const { orderLimiter, paymentLimiter, writeLimiter } = require('../middleware/rateLimiter');
 const {
     handleValidation,
@@ -43,7 +43,7 @@ const router = express.Router();
 // ---------------------------------------------------------------------------
 
 /** GET /cart */
-router.get('/cart', requireAuth, async (req, res) => {
+router.get('/cart', requireAuth, requirePatient, async (req, res) => {
     try {
         const cart = await Cart.findOne({ email: req.user.email });
         return res.json(cart ? cart.items : []);
@@ -54,7 +54,7 @@ router.get('/cart', requireAuth, async (req, res) => {
 });
 
 /** POST /cart - add (or increment) an item. */
-router.post('/cart', requireAuth, writeLimiter, cartAddValidation, handleValidation, async (req, res) => {
+router.post('/cart', requireAuth, requirePatient, writeLimiter, cartAddValidation, handleValidation, async (req, res) => {
     const { productId, medicineName, price, image_url, quantity = 1 } = req.body;
     try {
         let cart = await Cart.findOne({ email: req.user.email });
@@ -76,7 +76,7 @@ router.post('/cart', requireAuth, writeLimiter, cartAddValidation, handleValidat
 });
 
 /** PUT /cart - replace the whole cart. */
-router.put('/cart', requireAuth, writeLimiter, cartUpdateValidation, handleValidation, async (req, res) => {
+router.put('/cart', requireAuth, requirePatient, writeLimiter, cartUpdateValidation, handleValidation, async (req, res) => {
     const { items } = req.body;
     try {
         let cart = await Cart.findOne({ email: req.user.email });
@@ -99,7 +99,7 @@ router.put('/cart', requireAuth, writeLimiter, cartUpdateValidation, handleValid
 });
 
 /** DELETE /cart - empty the cart. */
-router.delete('/cart', requireAuth, writeLimiter, async (req, res) => {
+router.delete('/cart', requireAuth, requirePatient, writeLimiter, async (req, res) => {
     try {
         await Cart.deleteOne({ email: req.user.email });
         return res.json({ message: 'Cart cleared' });
@@ -136,7 +136,7 @@ router.delete('/cart', requireAuth, writeLimiter, async (req, res) => {
  * The two paths share the authentication, ownership, idempotency, cart
  * snapshot, backend pricing, stock validation and cart cleanup behaviour.
  */
-router.post('/orders', requireAuth, orderLimiter, orderPlaceValidation, handleValidation, async (req, res) => {
+router.post('/orders', requireAuth, requirePatient, orderLimiter, orderPlaceValidation, handleValidation, async (req, res) => {
     const {
         email,
         name,
@@ -548,7 +548,7 @@ router.get('/order/:id', requireOwnerOrAdmin, orderIdParamValidation, handleVali
  * POST /payments - record a payment attempt against an order.
  * The caller must be the owner of the order (or an administrator).
  */
-router.post('/payments', requireAuth, paymentLimiter, paymentValidation, handleValidation, async (req, res) => {
+router.post('/payments', requireAuth, requirePatient, paymentLimiter, paymentValidation, handleValidation, async (req, res) => {
     const { orderId, email, paymentMethod, amount } = req.body;
     try {
         const order = await Order.findById(orderId);
@@ -580,7 +580,7 @@ router.post('/payments', requireAuth, paymentLimiter, paymentValidation, handleV
 // ---------------------------------------------------------------------------
 
 /** POST /vouchers/apply */
-router.post('/vouchers/apply', requireAuth, writeLimiter, voucherValidation, handleValidation, async (req, res) => {
+router.post('/vouchers/apply', requireAuth, requirePatient, writeLimiter, voucherValidation, handleValidation, async (req, res) => {
     const { code } = req.body;
     try {
         // Mock voucher logic

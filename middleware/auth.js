@@ -142,6 +142,52 @@ const requireAdmin = async (req, res, next) => {
 };
 
 /**
+ * Requires an authenticated caller whose CURRENT MongoDB role is exactly
+ * 'User' - the Patient role.
+ *
+ * The role is read exclusively from the MongoDB `usersInfo` document that
+ * `requireAuth` resolved. A client supplied flag, a JWT claim or a Firebase
+ * custom claim is NEVER trusted, and the role is re-read from the database on
+ * every request, so a promotion or a demotion takes effect immediately.
+ *
+ * ALLOWED:
+ *   - 'User'  - an ordinary customer, INCLUDING a doctor applicant that still
+ *               holds the 'User' role.
+ *
+ * REFUSED (403):
+ *   - 'Doctor' - an approved AND a suspended doctor.
+ *   - 'Admin'  - an administrator.
+ *
+ * WHY THE DOCTOR APPLICATION STATUS IS NOT CONSULTED
+ * --------------------------------------------------
+ * The doctor application status and the account role are two DIFFERENT things.
+ * A pending, rejected or suspended APPLICANT keeps the 'User' role, so it
+ * keeps the ordinary User permissions of that role. Only an approval promotes
+ * the account to 'Doctor' (see controllers/doctorApplications.js). This
+ * middleware therefore decides on the ROLE ALONE and never on the doctor
+ * profile - unlike `requireMediBotAccess`, which deliberately applies the
+ * stricter doctor-profile rule to the MediBot assistant.
+ *
+ * This middleware MUST be mounted behind `requireAuth`, which resolves the
+ * caller and attaches the database user to `req.user`. A missing, malformed,
+ * expired or revoked token is therefore answered with 401 by `requireAuth`.
+ */
+const requirePatient = async (req, res, next) => {
+    const user = req.user;
+    if (!user) {
+        // Defensive: the guard is always mounted behind `requireAuth`.
+        return res.status(401).json({
+            error: 'Authorization token required',
+            code: AUTH_ERROR_CODES.TOKEN_MISSING,
+        });
+    }
+    if (user.role !== 'User') {
+        return res.status(403).json({ error: 'Unauthorized: Patient access required' });
+    }
+    return next();
+};
+
+/**
  * Allows the resource owner OR an administrator through.
  * Used by routes such as GET /orders/:id and DELETE /appointments/:id.
  */
@@ -323,6 +369,7 @@ const requireMediBotAccess = async (req, res, next) => {
 module.exports = {
     requireAuth,
     requireAdmin,
+    requirePatient,
     requireOwnerOrAdmin,
     requireDoctor,
     requireMediBotAccess,

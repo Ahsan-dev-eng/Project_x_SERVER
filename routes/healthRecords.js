@@ -4,7 +4,7 @@ const healthRecords = require('../controllers/healthRecords');
 const consent = require('../controllers/consent');
 const doctorRecords = require('../controllers/doctorRecords');
 
-const { requireAuth, requireDoctor } = require('../middleware/auth');
+const { requireAuth, requirePatient, requireDoctor } = require('../middleware/auth');
 const { requireConsent } = require('../middleware/consent');
 const { handleUpload } = require('../middleware/upload');
 const { writeLimiter } = require('../middleware/rateLimiter');
@@ -37,13 +37,14 @@ const router = express.Router();
 // Overview and profile
 // ---------------------------------------------------------------------------
 
-router.get('/health-records/overview', requireAuth, healthRecords.getOverview);
+router.get('/health-records/overview', requireAuth, requirePatient, healthRecords.getOverview);
 
-router.get('/health-records/profile', requireAuth, healthRecords.getProfile);
+router.get('/health-records/profile', requireAuth, requirePatient, healthRecords.getProfile);
 
 router.put(
     '/health-records/profile',
     requireAuth,
+    requirePatient,
     writeLimiter,
     rejectUnknownFields([
         'fullName', 'dateOfBirth', 'bloodGroup', 'gender', 'heightCm', 'weightKg',
@@ -58,11 +59,12 @@ router.put(
 // Medical history
 // ---------------------------------------------------------------------------
 
-router.get('/health-records/history', requireAuth, healthRecords.getHistory);
+router.get('/health-records/history', requireAuth, requirePatient, healthRecords.getHistory);
 
 router.post(
     '/health-records/history',
     requireAuth,
+    requirePatient,
     writeLimiter,
     rejectUnknownFields(['condition', 'diagnosedOn', 'status', 'treatingDoctor', 'notes']),
     medicalHistoryValidation,
@@ -73,6 +75,7 @@ router.post(
 router.put(
     '/health-records/history/:id',
     requireAuth,
+    requirePatient,
     writeLimiter,
     healthRecordIdParamValidation,
     rejectUnknownFields(['condition', 'diagnosedOn', 'status', 'treatingDoctor', 'notes']),
@@ -84,6 +87,7 @@ router.put(
 router.delete(
     '/health-records/history/:id',
     requireAuth,
+    requirePatient,
     writeLimiter,
     healthRecordIdParamValidation,
     healthRecords.deleteHistoryEntry
@@ -93,11 +97,12 @@ router.delete(
 // Allergies
 // ---------------------------------------------------------------------------
 
-router.get('/health-records/allergies', requireAuth, healthRecords.getAllergies);
+router.get('/health-records/allergies', requireAuth, requirePatient, healthRecords.getAllergies);
 
 router.post(
     '/health-records/allergies',
     requireAuth,
+    requirePatient,
     writeLimiter,
     rejectUnknownFields(['allergen', 'reaction', 'severity', 'reportedOn', 'notes']),
     allergyValidation,
@@ -108,6 +113,7 @@ router.post(
 router.put(
     '/health-records/allergies/:id',
     requireAuth,
+    requirePatient,
     writeLimiter,
     healthRecordIdParamValidation,
     rejectUnknownFields(['allergen', 'reaction', 'severity', 'reportedOn', 'notes']),
@@ -119,6 +125,7 @@ router.put(
 router.delete(
     '/health-records/allergies/:id',
     requireAuth,
+    requirePatient,
     writeLimiter,
     healthRecordIdParamValidation,
     healthRecords.deleteAllergy
@@ -128,19 +135,20 @@ router.delete(
 // Prescriptions and consultations (read-only)
 // ---------------------------------------------------------------------------
 
-router.get('/health-records/prescriptions', requireAuth, healthRecords.getPrescriptions);
+router.get('/health-records/prescriptions', requireAuth, requirePatient, healthRecords.getPrescriptions);
 
-router.get('/health-records/consultations', requireAuth, healthRecords.getConsultations);
+router.get('/health-records/consultations', requireAuth, requirePatient, healthRecords.getConsultations);
 
 // ---------------------------------------------------------------------------
 // Medical documents
 // ---------------------------------------------------------------------------
 
-router.get('/health-records/documents', requireAuth, healthRecords.getDocuments);
+router.get('/health-records/documents', requireAuth, requirePatient, healthRecords.getDocuments);
 
 router.post(
     '/health-records/documents',
     requireAuth,
+    requirePatient,
     writeLimiter,
     handleUpload,
     documentUploadValidation,
@@ -152,6 +160,7 @@ router.post(
 router.get(
     '/health-records/documents/:id/download',
     requireAuth,
+    requirePatient,
     healthRecordIdParamValidation,
     healthRecords.downloadDocument
 );
@@ -159,6 +168,7 @@ router.get(
 router.delete(
     '/health-records/documents/:id',
     requireAuth,
+    requirePatient,
     writeLimiter,
     healthRecordIdParamValidation,
     healthRecords.deleteDocument
@@ -168,11 +178,12 @@ router.delete(
 // Access and consent (patient facing)
 // ---------------------------------------------------------------------------
 
-router.get('/health-records/access/grants', requireAuth, consent.getGrants);
+router.get('/health-records/access/grants', requireAuth, requirePatient, consent.getGrants);
 
 router.post(
     '/health-records/access/grant',
     requireAuth,
+    requirePatient,
     writeLimiter,
     rejectUnknownFields(['doctorId', 'doctorName', 'specialty', 'recordScopes', 'expiresOn']),
     consentGrantValidation,
@@ -183,12 +194,13 @@ router.post(
 router.post(
     '/health-records/access/grants/:id/revoke',
     requireAuth,
+    requirePatient,
     writeLimiter,
     healthRecordIdParamValidation,
     consent.revokeGrant
 );
 
-router.get('/health-records/access/logs', requireAuth, consent.getAccessLogs);
+router.get('/health-records/access/logs', requireAuth, requirePatient, consent.getAccessLogs);
 
 // ---------------------------------------------------------------------------
 // Doctor facing patient records (additional to the frontend contract)
