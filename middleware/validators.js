@@ -1,4 +1,4 @@
-const { body, param, query, validationResult } = require('express-validator');
+const { body, header, param, query, validationResult } = require('express-validator');
 const mongoose = require('mongoose');
 
 const {
@@ -309,6 +309,80 @@ const medicineCreateValidation = [
 
 const medicineIdParamValidation = [
     param('id').custom(isValidObjectId).withMessage('Invalid medicine ID'),
+];
+
+/**
+ * Admin inventory stock adjustment validation.
+ *
+ * The operation discriminator decides which value is authoritative:
+ *   - `set`    requires `onHand` and rejects `delta`
+ *   - `adjust` requires `delta` and rejects `onHand`
+ *
+ * The route also rejects every unknown body field, so a client can never send
+ * `reservedStock` (or any other inventory field) in this request.
+ */
+const inventoryStockAdjustmentValidation = [
+    param('id').custom(isValidObjectId).withMessage('Invalid medicine ID'),
+    header('Idempotency-Key')
+        .exists()
+        .withMessage('The Idempotency-Key header is required')
+        .bail()
+        .isString()
+        .withMessage('The Idempotency-Key header must be a string')
+        .bail()
+        .trim()
+        .isLength({ min: 8, max: 200 })
+        .withMessage('The Idempotency-Key header must be between 8 and 200 characters')
+        .bail()
+        .matches(/^[\x21-\x7E]+$/)
+        .withMessage('The Idempotency-Key header must contain only printable characters'),
+    body('operation')
+        .isIn(['set', 'adjust'])
+        .withMessage('operation must be either set or adjust'),
+    body('reason')
+        .isString()
+        .trim()
+        .notEmpty()
+        .withMessage('reason is required')
+        .isLength({ max: 500 })
+        .withMessage('reason must be at most 500 characters'),
+    body('onHand')
+        .optional()
+        .isInt({ min: 0, max: Number.MAX_SAFE_INTEGER })
+        .withMessage('onHand must be a non-negative integer')
+        .toInt(),
+    body('delta')
+        .optional()
+        .isInt({ min: -Number.MAX_SAFE_INTEGER, max: Number.MAX_SAFE_INTEGER })
+        .withMessage('delta must be an integer')
+        .toInt(),
+    body('operation').custom((operation, { req }) => {
+        const hasOnHand = Object.prototype.hasOwnProperty.call(req.body, 'onHand');
+        const hasDelta = Object.prototype.hasOwnProperty.call(req.body, 'delta');
+
+        if (operation === 'set' && !hasOnHand) {
+            throw new Error('onHand is required for a set operation');
+        }
+        if (operation === 'set' && hasDelta) {
+            throw new Error('delta is not allowed for a set operation');
+        }
+        if (operation === 'adjust' && !hasDelta) {
+            throw new Error('delta is required for an adjust operation');
+        }
+        if (operation === 'adjust' && hasOnHand) {
+            throw new Error('onHand is not allowed for an adjust operation');
+        }
+        return true;
+    }),
+];
+
+/** Admin inventory audit-history query validation. */
+const inventoryAuditHistoryValidation = [
+    ...paginationValidation,
+    query('medicineId')
+        .optional()
+        .custom(isValidObjectId)
+        .withMessage('Invalid medicine ID'),
 ];
 
 
@@ -713,6 +787,8 @@ module.exports = {
     doctorUpdateValidation,
     medicineCreateValidation,
     medicineIdParamValidation,
+    inventoryStockAdjustmentValidation,
+    inventoryAuditHistoryValidation,
     reviewValidation,
     cartAddValidation,
     cartUpdateValidation,

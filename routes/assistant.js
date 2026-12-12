@@ -1,6 +1,7 @@
 const express = require('express');
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 
+const { requireAuth, requireMediBotAccess } = require('../middleware/auth');
 const { writeLimiter } = require('../middleware/rateLimiter');
 const { handleValidation, chatValidation } = require('../middleware/validators');
 
@@ -12,8 +13,25 @@ const genAI = process.env.API_KEY ? new GoogleGenerativeAI(process.env.API_KEY) 
 
 /**
  * POST /chat - the MediBot assistant.
+ *
+ * ACCESS CONTROL
+ * --------------
+ * MediBot is available to authenticated Users, authenticated Admins and
+ * APPROVED Doctors only:
+ *
+ *   - `requireAuth` resolves the caller from the bearer token and attaches the
+ *     MongoDB `usersInfo` document to `req.user`. A missing, malformed,
+ *     expired or revoked token is answered with 401.
+ *   - `requireMediBotAccess` then reads the role from that DATABASE document
+ *     (never from a client supplied role, a JWT claim or a Firebase custom
+ *     claim) and checks the CURRENT doctor profile status. A pending,
+ *     suspended or rejected doctor - and a doctor account without a linked
+ *     doctor profile - is answered with 403.
+ *
+ * The existing rate limiting, input validation, AI provider fallback and
+ * error handling are unchanged.
  */
-router.post('/chat', writeLimiter, chatValidation, handleValidation, async (req, res) => {
+router.post('/chat', requireAuth, requireMediBotAccess, writeLimiter, chatValidation, handleValidation, async (req, res) => {
     const { message } = req.body;
     if (!genAI) {
         return res.status(503).json({ error: 'Chat assistant is not configured on this server.' });

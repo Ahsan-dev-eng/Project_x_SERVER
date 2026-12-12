@@ -66,6 +66,12 @@ const isTransactionUnsupportedError = (err) => {
  * @param {*} err
  * @returns {boolean}
  */
+const isUnknownTransactionCommitResult = (err) => {
+    if (!err) return false;
+    if (err.code === 251) return true;
+    return String(err.errorLabels || '').includes('UnknownTransactionCommitResult');
+};
+
 const isRetryableTransactionError = (err) => {
     if (!err) return false;
     if (err.code === 112 || err.code === 251) return true;
@@ -82,13 +88,14 @@ const isRetryableTransactionError = (err) => {
  * that is perfectly valid. The number of retries is bounded.
  *
  * @param {(session: import('mongoose').ClientSession) => Promise<any>} work
- * @param {{maxRetries?: number}} [options]
+ * @param {{maxRetries?: number, retryUnknownCommit?: boolean}} [options]
  * @returns {Promise<any>} the value returned by `work`
  */
 const runInTransaction = async (work, options = {}) => {
     const maxRetries = Number.isInteger(options.maxRetries)
         ? Math.max(0, options.maxRetries)
         : DEFAULT_MAX_RETRIES;
+    const retryUnknownCommit = options.retryUnknownCommit === true;
 
     const connection = mongoose.connection;
 
@@ -105,6 +112,33 @@ const runInTransaction = async (work, options = {}) => {
         try {
             session.startTransaction();
             const result = await work(session);
+
+            // For a non-idempotent operation, an unknown COMMIT result must
+            // never replay `work`: the first COMMIT may already have landed.
+            // Retrying only the COMMIT asks MongoDB for the same transaction's
+            // result without applying the stock/audit changes a second time.
+            if (retryUnknownCommit) {
+                let commitAttempt = 0;
+                // eslint-disable-next-line no-constant-condition
+                while (true) {
+                    try {
+                        await session.commitTransaction();
+                        return result;
+                    } catch (err) {
+                        if (
+                            !isUnknownTransactionCommitResult(err)
+                            || commitAttempt >= maxRetries
+                        ) {
+                            throw err;
+                        }
+                        commitAttempt += 1;
+                        await new Promise((resolve) => {
+                            setTimeout(resolve, Math.min(5 * commitAttempt, 50));
+                        });
+                    }
+                }
+            }
+
             await session.commitTransaction();
             return result;
         } catch (err) {
@@ -118,7 +152,11 @@ const runInTransaction = async (work, options = {}) => {
                 throw new TransactionUnavailableError();
             }
 
-            if (isRetryableTransactionError(err) && attempt < maxRetries) {
+            if (
+                isRetryableTransactionError(err)
+                && !(retryUnknownCommit && isUnknownTransactionCommitResult(err))
+                && attempt < maxRetries
+            ) {
                 attempt += 1;
                 // A short backoff before the retry. Without it, a burst of
                 // transactions that all write the SAME document keeps
@@ -143,5 +181,6 @@ module.exports = {
     TransactionUnavailableError,
     isTransactionUnsupportedError,
     isRetryableTransactionError,
+    isUnknownTransactionCommitResult,
     runInTransaction,
 };

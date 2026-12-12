@@ -249,6 +249,20 @@ const PHASE5_INDEXES = [
         legacyNote: 'The collection is new, so there is no legacy data.',
     },
     {
+        collection: 'inventory_audit_logs',
+        name: 'phase5_inventory_audit_actor_idempotency_unique',
+        keys: { actorId: 1, idempotencyKey: 1 },
+        options: {
+            unique: true,
+            partialFilterExpression: {
+                actorId: { $type: 'objectId' },
+                idempotencyKey: { $type: 'string' },
+            },
+        },
+        purpose: 'One manual stock operation per idempotency key per administrator, regardless of medicine or operation.',
+        legacyNote: 'Audit rows without an actor or an idempotency key are not indexed. An administrator key cannot be reused for another medicine or operation.',
+    },
+    {
         collection: 'cleanup_audit_logs',
         name: 'phase5_cleanup_audit_lookup',
         keys: { orderId: 1, occurredAt: -1 },

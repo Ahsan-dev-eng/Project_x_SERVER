@@ -1,14 +1,27 @@
 const express = require('express');
 const mongoose = require('mongoose');
 
-const { Medicine, Doctor, Appointment, Article, Review, publicDoctorFilter } = require('../models');
+const {
+    Medicine,
+    Doctor,
+    Appointment,
+    Article,
+    Review,
+    InventoryAuditLog,
+    publicDoctorFilter,
+} = require('../models');
 const { requireAdmin } = require('../middleware/auth');
 const { writeLimiter, reviewLimiter } = require('../middleware/rateLimiter');
+const { applyManualStockOperation, StockError } = require('../services/inventory');
+const { TransactionUnavailableError } = require('../services/transaction');
 const {
     handleValidation,
     paginationValidation,
     medicineCreateValidation,
     medicineIdParamValidation,
+    inventoryStockAdjustmentValidation,
+    inventoryAuditHistoryValidation,
+    rejectUnknownFields,
     doctorIdParamValidation,
     doctorUpdateValidation,
     reviewValidation,
@@ -103,6 +116,105 @@ router.get('/medicine_info/:id', async (req, res) => {
         return res.status(500).json({ error: 'Error fetching medicine' });
     }
 });
+
+/**
+ * PATCH /medicine_info/:id/stock - Admin only.
+ *
+ * Body:
+ *   { operation: 'set',    onHand: 25, reason: 'Stock count' }
+ *   { operation: 'adjust', delta: -2,  reason: 'Damaged units' }
+ *
+ * The required `Idempotency-Key` header makes a repeated manual operation
+ * resolve to the original audit result instead of changing stock again.
+ *
+ * `reservedStock` is not accepted. It is owned exclusively by the reservation,
+ * release and consumption workflows.
+ */
+router.patch(
+    '/medicine_info/:id/stock',
+    requireAdmin,
+    writeLimiter,
+    rejectUnknownFields(['operation', 'onHand', 'delta', 'reason']),
+    inventoryStockAdjustmentValidation,
+    handleValidation,
+    async (req, res) => {
+        try {
+            const result = await applyManualStockOperation({
+                productId: req.params.id,
+                operation: req.body.operation,
+                onHand: req.body.onHand,
+                delta: req.body.delta,
+                reason: req.body.reason,
+                idempotencyKey: req.get('Idempotency-Key'),
+                actor: {
+                    userId: req.user._id,
+                    role: req.user.role,
+                },
+            });
+
+            return res.json(result);
+        } catch (err) {
+            if (err instanceof StockError) {
+                return res.status(err.status).json({ error: err.message, code: err.code });
+            }
+            if (err instanceof TransactionUnavailableError) {
+                return res.status(503).json({ error: err.message });
+            }
+            console.error('Error updating medicine stock:', err.name, err.message);
+            return res.status(500).json({ error: 'Error updating medicine stock' });
+        }
+    }
+);
+
+/**
+ * GET /admin/inventory/audit-history - Admin only.
+ *
+ * Query:
+ *   page       - 1-based page number (default 1)
+ *   limit      - records per page, 1-100 (default 20)
+ *   medicineId - optional medicine ObjectId filter
+ */
+router.get(
+    '/admin/inventory/audit-history',
+    requireAdmin,
+    inventoryAuditHistoryValidation,
+    handleValidation,
+    async (req, res) => {
+        try {
+            const {
+                page = 1,
+                limit = 20,
+                medicineId,
+            } = req.query;
+            const query = medicineId ? { medicineId } : {};
+            const skip = (Number(page) - 1) * Number(limit);
+            // The filtered form matches the declared Phase 5 compound index.
+            // The unfiltered form still has a deterministic newest-first sort.
+            const sort = medicineId
+                ? { medicineId: 1, occurredAt: -1 }
+                : { occurredAt: -1, _id: -1 };
+
+            const [auditLogs, total] = await Promise.all([
+                InventoryAuditLog.find(query)
+                    .sort(sort)
+                    .skip(skip)
+                    .limit(Number(limit))
+                    .lean(),
+                InventoryAuditLog.countDocuments(query),
+            ]);
+
+            return res.json({
+                auditLogs,
+                total,
+                page: Number(page),
+                pages: Math.ceil(total / Number(limit)),
+            });
+        } catch (err) {
+            console.error('Error fetching inventory audit history:', err.name, err.message);
+            return res.status(500).json({ error: 'Error fetching inventory audit history' });
+        }
+    }
+);
 
 /** PATCH /medicine_info/:id/top-rated - admin only. */
 router.patch('/medicine_info/:id/top-rated', requireAdmin, writeLimiter, medicineIdParamValidation, handleValidation, async (req, res) => {

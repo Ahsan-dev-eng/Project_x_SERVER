@@ -11,7 +11,8 @@
  *   3. the legacy appointment slots that already occupy a doctor/date/time,
  *   4. the doctor-days whose capacity counter still has to be initialised,
  *   5. the orders whose cleanup fields are missing or null,
- *   6. the medicines whose stock is still unknown.
+ *   6. the medicines whose stock is still unknown,
+ *   7. the quantity/onHand consistency of every medicine.
  *
  * WHAT THIS SCRIPT NEVER DOES
  * ---------------------------
@@ -131,9 +132,52 @@ const reportUnknownStock = async () => {
     const { Medicine } = require('../models');
     return Medicine.collection.aggregate([
         { $match: { $or: [{ onHand: { $exists: false } }, { onHand: null }] } },
-        { $project: { _id: 1, medicine_name: 1, price: 1, onHand: 1, reservedStock: 1 } },
+        { $project: { _id: 1, medicine_name: 1, price: 1, quantity: 1, onHand: 1, reservedStock: 1 } },
         { $limit: 200 },
     ]).toArray();
+};
+
+/**
+ * Reports the quantity/onHand consistency of every medicine.
+ *
+ * This is a READ ONLY diagnostic. It does not apply the migration or write
+ * any missing quantity/onHand value.
+ *
+ * @returns {Promise<Array<object>>}
+ */
+const reportMedicineStockConsistency = async () => {
+    const { Medicine } = require('../models');
+    const medicines = await Medicine.collection.aggregate([
+        { $project: { _id: 1, medicine_name: 1, quantity: 1, onHand: 1, reservedStock: 1 } },
+    ]).toArray();
+
+    return medicines.map((medicine) => {
+        const hasQuantity = Object.prototype.hasOwnProperty.call(medicine, 'quantity');
+        const validQuantity = hasQuantity
+            && typeof medicine.quantity === 'number'
+            && Number.isInteger(medicine.quantity)
+            && medicine.quantity >= 0;
+        const hasOnHand = Object.prototype.hasOwnProperty.call(medicine, 'onHand');
+        const hasReservedStock = Object.prototype.hasOwnProperty.call(medicine, 'reservedStock');
+
+        let consistency;
+        if (!validQuantity) consistency = 'INVALID_QUANTITY';
+        else if (!hasOnHand || medicine.onHand === null) consistency = 'BACKFILL_CANDIDATE';
+        else if (medicine.onHand === medicine.quantity) consistency = 'CONSISTENT';
+        else consistency = 'CONFLICT';
+
+        return {
+            _id: medicine._id,
+            medicine_name: medicine.medicine_name,
+            quantity: hasQuantity ? medicine.quantity : null,
+            quantityExists: hasQuantity,
+            onHand: hasOnHand ? medicine.onHand : null,
+            onHandExists: hasOnHand,
+            reservedStock: hasReservedStock ? medicine.reservedStock : 0,
+            reservedStockExists: hasReservedStock,
+            consistency,
+        };
+    });
 };
 
 /**
@@ -327,6 +371,27 @@ const run = async () => {
         medicines.forEach((medicine) => {
             log(`     ${medicine._id} ${medicine.medicine_name} onHand=${medicine.onHand}`);
         });
+    }
+
+    line();
+    log('MEDICINE QUANTITY / ONHAND CONSISTENCY');
+    const stockConsistency = await reportMedicineStockConsistency();
+    const consistencyCounts = stockConsistency.reduce((counts, medicine) => {
+        counts[medicine.consistency] = (counts[medicine.consistency] || 0) + 1;
+        return counts;
+    }, {});
+    log(`  BACKFILL_CANDIDATE=${consistencyCounts.BACKFILL_CANDIDATE || 0}`);
+    log(`  CONSISTENT=${consistencyCounts.CONSISTENT || 0}`);
+    log(`  CONFLICT=${consistencyCounts.CONFLICT || 0}`);
+    log(`  INVALID_QUANTITY=${consistencyCounts.INVALID_QUANTITY || 0}`);
+    stockConsistency.slice(0, 200).forEach((medicine) => {
+        const quantity = medicine.quantityExists ? medicine.quantity : 'MISSING';
+        const onHand = medicine.onHandExists ? medicine.onHand : 'MISSING';
+        const reservedStock = medicine.reservedStockExists ? medicine.reservedStock : 'MISSING (treated as 0)';
+        log(`     ${medicine._id} ${medicine.medicine_name} quantity=${quantity} onHand=${onHand} reservedStock=${reservedStock} consistency=${medicine.consistency}`);
+    });
+    if (stockConsistency.length > 200) {
+        log(`  ... ${stockConsistency.length - 200} additional medicine(s) were not listed.`);
     }
 
     line('=');

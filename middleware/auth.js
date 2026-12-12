@@ -163,6 +163,27 @@ const requireOwnerOrAdmin = async (req, res, next) => {
 };
 
 /**
+ * Loads the catalogue profile that is linked to an authenticated account.
+ *
+ * This is the single source of truth for doctor eligibility. It is shared by
+ * `requireDoctor` and `requireMediBotAccess` so the two gates can never drift
+ * apart.
+ *
+ * The profile is read from the MongoDB `doctor_info` collection. The status is
+ * never taken from a request body, a JWT claim or a Firebase custom claim.
+ *
+ * @param {object} userId the `usersInfo` id of the account
+ * @returns {Promise<{status:'ok'|'error', profile:object|null, error?:Error}>}
+ */
+const loadDoctorProfile = async (userId) => {
+    try {
+        return { status: 'ok', profile: await Doctor.findOne({ userId }) };
+    } catch (err) {
+        return { status: 'error', error: err };
+    }
+};
+
+/**
  * Requires a valid token AND the `Doctor` role.
  *
  * The role is read exclusively from the MongoDB `usersInfo` collection, exactly
@@ -194,25 +215,108 @@ const requireDoctor = async (req, res, next) => {
         return res.status(403).json({ error: 'Unauthorized: Doctor access required' });
     }
 
-    let profile;
-    try {
-        profile = await Doctor.findOne({ userId: resolved.user._id });
-    } catch (err) {
-        console.error('Error loading the doctor profile:', err.name, err.message);
+    const profileResult = await loadDoctorProfile(resolved.user._id);
+    if (profileResult.status === 'error') {
+        console.error('Error loading the doctor profile:', profileResult.error.name, profileResult.error.message);
         return res.status(500).json({ error: 'Authentication service error' });
     }
-    if (!profile) {
+    if (!profileResult.profile) {
         return res.status(403).json({ error: 'Doctor account is not linked to a doctor profile' });
     }
-    if (profile.verificationStatus !== 'approved') {
+    if (profileResult.profile.verificationStatus !== 'approved') {
         return res.status(403).json({ error: 'Doctor account is not approved' });
     }
 
     req.user = resolved.user;
     req.auth = { source: resolved.source, claims: resolved.claims };
+    req.doctorProfile = profileResult.profile;
+    req.doctorId = profileResult.profile._id;
+    req.doctorUserId = resolved.user._id;
+    return next();
+};
+
+/**
+ * Requires an authenticated caller whose CURRENT MongoDB role and doctor
+ * profile allow access to the MediBot assistant.
+ *
+ * ALLOWED:
+ *   - 'User'  - an authenticated customer
+ *   - 'Admin' - any administrator
+ *   - 'Doctor' - ONLY when the account is linked to a doctor profile whose
+ *     current verification status is 'approved'
+ *
+ * EVERYTHING ELSE is refused with 403:
+ *   - a pending, under-review, requires-changes, rejected or suspended doctor
+ *   - a doctor account without a linked doctor profile
+ *
+ * The role ALWAYS comes from the MongoDB `usersInfo` document that
+ * `requireAuth` resolved. A client supplied role (request body), a JWT role
+ * claim or a Firebase custom claim is NEVER trusted.
+ *
+ * WHY A LINKED DOCTOR PROFILE IS ALSO CHECKED FOR A 'User'
+ * ------------------------------------------------------
+ * A doctor APPLICATION is not the same thing as an approved doctor account. In
+ * the self-registration workflow the applicant keeps the 'User' role until an
+ * administrator approves the application, and a rejected or suspended
+ * application NEVER gets the 'Doctor' role. A role-only check would therefore
+ * let a pending, rejected or suspended doctor applicant use MediBot. So when
+ * the account has a linked doctor profile, the CURRENT verification status of
+ * that profile decides - only 'approved' passes.
+ *
+ * An account without any doctor profile is an ordinary customer and is
+ * allowed, exactly like a plain 'User'.
+ *
+ * This middleware MUST be mounted behind `requireAuth`, which resolves the
+ * caller and attaches the database user to `req.user`.
+ */
+const requireMediBotAccess = async (req, res, next) => {
+    const user = req.user;
+    if (!user) {
+        // Defensive: the guard is always mounted behind `requireAuth`.
+        return res.status(401).json({
+            error: 'Authorization token required',
+            code: AUTH_ERROR_CODES.TOKEN_MISSING,
+        });
+    }
+
+    // An administrator is never blocked, whatever else is attached to it.
+    if (user.role === 'Admin') {
+        return next();
+    }
+
+    const profileResult = await loadDoctorProfile(user._id);
+    if (profileResult.status === 'error') {
+        console.error('Error loading the doctor profile:', profileResult.error.name, profileResult.error.message);
+        return res.status(500).json({ error: 'Authentication service error' });
+    }
+    const profile = profileResult.profile;
+
+    if (!profile) {
+        // No doctor profile at all.
+        if (user.role === 'Doctor') {
+            return res.status(403).json({ error: 'Doctor account is not linked to a doctor profile' });
+        }
+        if (user.role === 'User') {
+            return next();
+        }
+        return res.status(403).json({
+            error: 'Unauthorized: MediBot access requires an approved account',
+        });
+    }
+
+    // A doctor profile exists - it MUST be currently approved.
+    if (profile.verificationStatus !== 'approved') {
+        return res.status(403).json({ error: 'Doctor account is not approved' });
+    }
+    if (user.role !== 'Doctor' && user.role !== 'User') {
+        return res.status(403).json({
+            error: 'Unauthorized: MediBot access requires an approved account',
+        });
+    }
+
     req.doctorProfile = profile;
     req.doctorId = profile._id;
-    req.doctorUserId = resolved.user._id;
+    req.doctorUserId = user._id;
     return next();
 };
 
@@ -221,6 +325,7 @@ module.exports = {
     requireAdmin,
     requireOwnerOrAdmin,
     requireDoctor,
+    requireMediBotAccess,
     AUTH_ERROR_CODES,
     respondAuthFailure,
 };

@@ -1511,6 +1511,12 @@ const inventoryAuditLogSchema = new mongoose.Schema({
     // Who performed the change.
     actorId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     actorRole: { type: String, default: '', trim: true },
+    // The client supplied idempotency key of a MANUAL stock operation. It is
+    // scoped to `actorId` and is absent on reserve/release/consume audit rows.
+    // The client fingerprint is never accepted; the server computes it.
+    idempotencyKey: { type: String, default: undefined },
+    // The server-computed SHA-256 fingerprint of the manual operation request.
+    payloadFingerprint: { type: String, default: undefined },
     occurredAt: { type: Date, default: Date.now },
 }, { timestamps: false });
 
