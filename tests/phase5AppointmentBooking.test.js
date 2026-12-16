@@ -104,6 +104,12 @@ describe('Phase 4 - Stripe appointment checkout', () => {
         process.env.STRIPE_WEBHOOK_SECRET = TEST_WEBHOOK_SECRET;
         process.env.STRIPE_SUCCESS_URL = TEST_SUCCESS_URL;
         process.env.STRIPE_CANCEL_URL = TEST_CANCEL_URL;
+        // The Checkout redirect URLs are PER BUSINESS TYPE. An appointment uses
+        // the APPOINTMENT pair, so it can never be sent back to the medicine
+        // order return route.
+        process.env.STRIPE_APPOINTMENT_SUCCESS_URL = TEST_SUCCESS_URL;
+        process.env.STRIPE_APPOINTMENT_CANCEL_URL = TEST_CANCEL_URL;
+
         require('../services/stripeClient').resetStripeClient();
     });
 
@@ -162,6 +168,12 @@ describe('Phase 4 - Stripe appointment checkout, fees and idempotency', () => {
         process.env.STRIPE_WEBHOOK_SECRET = TEST_WEBHOOK_SECRET;
         process.env.STRIPE_SUCCESS_URL = TEST_SUCCESS_URL;
         process.env.STRIPE_CANCEL_URL = TEST_CANCEL_URL;
+        // The Checkout redirect URLs are PER BUSINESS TYPE. An appointment uses
+        // the APPOINTMENT pair, so it can never be sent back to the medicine
+        // order return route.
+        process.env.STRIPE_APPOINTMENT_SUCCESS_URL = TEST_SUCCESS_URL;
+        process.env.STRIPE_APPOINTMENT_CANCEL_URL = TEST_CANCEL_URL;
+
         require('../services/stripeClient').resetStripeClient();
     });
 
@@ -337,7 +349,7 @@ describe('Phase 4 - Stripe appointment checkout, fees and idempotency', () => {
         expect(params.metadata.amountCents).toBe('10000');
         expect(params.metadata.currency).toBe('usd');
         expect(params.client_reference_id).toBe(response.body.appointmentId);
-        expect(params.success_url).toBe(TEST_SUCCESS_URL);
+        expect(params.success_url).toBe(`${TEST_SUCCESS_URL}?appointmentId=${response.body.appointmentId}`);
         expect(params.cancel_url).toBe(TEST_CANCEL_URL);
 
         // The Stripe idempotency key is stable and appointment specific.
@@ -426,6 +438,12 @@ describe('Phase 4A - legacy slot protection', () => {
         process.env.STRIPE_WEBHOOK_SECRET = TEST_WEBHOOK_SECRET;
         process.env.STRIPE_SUCCESS_URL = TEST_SUCCESS_URL;
         process.env.STRIPE_CANCEL_URL = TEST_CANCEL_URL;
+        // The Checkout redirect URLs are PER BUSINESS TYPE. An appointment uses
+        // the APPOINTMENT pair, so it can never be sent back to the medicine
+        // order return route.
+        process.env.STRIPE_APPOINTMENT_SUCCESS_URL = TEST_SUCCESS_URL;
+        process.env.STRIPE_APPOINTMENT_CANCEL_URL = TEST_CANCEL_URL;
+
         require('../services/stripeClient').resetStripeClient();
         mockSession(10000);
     });

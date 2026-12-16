@@ -31,6 +31,7 @@ const {
     applySuccessfulPaymentTransition,
     releaseFailedPayment,
 } = require('./stripePayment');
+const { attemptOrderInvoice } = require('./medicineOrderInvoiceService');
 
 /** How long a reconciliation lease is valid. */
 const RECONCILIATION_LEASE_TTL_MS = 5 * 60 * 1000;
@@ -364,6 +365,18 @@ const applyReconciledPayment = async (session, order, token) => {
         }
         return applySuccessfulPaymentTransition(session, current, txn);
     });
+
+    if (result.outcome === 'paid' || result.outcome === 'duplicate') {
+        // The invoice is generated AFTER the payment transaction committed. The
+        // reconciliation verified the Checkout Session against Stripe itself,
+        // so this is exactly as authoritative as the webhook.
+        //
+        // A failure NEVER changes the reconciliation outcome and NEVER
+        // changes the payment state - the order stays 'paid'. The invoice is
+        // recovered through the administrator retry endpoint or a later
+        // delivery.
+        await attemptOrderInvoice(result.order._id);
+    }
 
     if (result.outcome === 'paid') {
         return {

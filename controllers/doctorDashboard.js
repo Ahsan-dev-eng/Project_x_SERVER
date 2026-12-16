@@ -268,7 +268,7 @@ const getDashboardOverview = async (req, res) => {
  * The projection is explicit so a column added to the `appointments`
  * collection later can never leak into this response by accident.
  */
-const DOCTOR_APPOINTMENT_FIELDS = '_id doctorId userEmail date time status';
+const DOCTOR_APPOINTMENT_FIELDS = '_id doctorId userEmail date time status appointmentStatus paymentStatus';
 
 /** The default page size of the doctor appointment list. */
 const DEFAULT_APPOINTMENT_LIMIT = 10;
@@ -390,6 +390,19 @@ const doctorAppointmentPayload = (appointment, patients) => {
         time: appointment.time || '',
         // A document written before the default existed is a 'Pending' one.
         status: appointment.status || APPOINTMENT_STATUSES[0],
+        // The canonical LIFECYCLE state of the appointment, i.e. the real
+        // booking state: 'Reserved' | 'Confirmed' | 'Completed' | 'Cancelled' |
+        // 'Expired'. It is written by the server only - the verified Stripe
+        // webhook moves 'Reserved' to 'Confirmed'. It is NEVER derived from
+        // `status` or from `paymentStatus`, so an appointment that predates the
+        // lifecycle reports `null`.
+        appointmentStatus: appointment.appointmentStatus ?? null,
+        // The PAYMENT state of the appointment, which is a separate concept
+        // from the booking state above. It is the canonical `paymentStatus`
+        // written by the verified Stripe payment transition, so it is never
+        // inferred from `status`. A legacy appointment that predates the
+        // payment lifecycle has no payment state and reports `null`.
+        paymentStatus: appointment.paymentStatus ?? null,
         // `null` when the patient account cannot be resolved unambiguously.
         patient: (key && patients.get(key)) || null,
     };
@@ -508,6 +521,7 @@ const getDoctorAppointment = async (req, res) => {
 };
 
 module.exports = {
+    doctorProfilePayload,
     getDoctorProfile,
     getDashboardOverview,
     getDoctorAppointments,

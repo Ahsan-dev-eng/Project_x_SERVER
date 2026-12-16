@@ -14,6 +14,7 @@ const { requireAdmin } = require('../middleware/auth');
 const { writeLimiter, reviewLimiter } = require('../middleware/rateLimiter');
 const { applyManualStockOperation, StockError } = require('../services/inventory');
 const { TransactionUnavailableError } = require('../services/transaction');
+const { getSlotDurationMinutes } = require('../services/appointmentAvailability');
 const {
     handleValidation,
     paginationValidation,
@@ -30,8 +31,101 @@ const {
 const router = express.Router();
 
 // ---------------------------------------------------------------------------
+// Public doctor payload
+// ---------------------------------------------------------------------------
+
+/**
+ * The PUBLIC view of one doctor.
+ *
+ * It is the doctor document with the `toJSON` transform applied (so the
+ * `specialization` / `specialty` aliases are present and the private
+ * application internals are already stripped) and with a few extra fields
+ * removed.
+ *
+ * WHY THESE FIELDS ARE EXCLUDED
+ * -----------------------------
+ * - `contact` is the doctor's personal phone number. It is part of the
+ *   professional profile the doctor maintains for their own dashboard, but it
+ *   is NOT a public booking channel and it must not be harvested by an
+ *   anonymous visitor who simply walks the public catalogue. The
+ *   authenticated doctor still receives it from `GET /doctor/profile`.
+ * - `userId` is the ACCOUNT LINKAGE - the internal id of the `usersInfo`
+ *   document that owns the profile. It is an implementation detail and is
+ *   never published.
+ * - `verifiedBy` is the internal id of the administrator who approved the
+ *   profile. It is an audit detail and is never published.
+ *
+ * The authenticated endpoints (`GET /doctor/profile`, `GET /admin/doctors`)
+ * keep their own explicit projections and are unaffected.
+ *
+ * THE PUBLIC AVAILABILITY SURFACE
+ * -------------------------------
+ * The doctor dashboard (`PUT /doctor/availability`) writes the canonical
+ * Phase 5 configuration: `weeklyWorkingHours`, `timeZone` and
+ * `slotDurationMinutes`. It does NOT write the legacy `availability` array
+ * (the weekday names), so that array stays empty on a doctor who configured
+ * their schedule in the dashboard.
+ *
+ * The three availability fields are therefore set EXPLICITLY here, so the
+ * public catalogue always carries the configured schedule and a later change
+ * to the model's own serialisation can never silently drop it.
+ *
+ * - `availability` is passed through UNCHANGED. A client that still reads the
+ *   legacy array keeps working exactly as before.
+ * - `weeklyWorkingHours` is the canonical list of `{ day, start, end }`
+ *   intervals in the doctor's local time.
+ * - `timeZone` is the stored IANA identifier. It stays `null` for a profile
+ *   that never configured one - no time zone is invented for the visitor.
+ * - `slotDurationMinutes` is the effective slot length, resolved by the very
+ *   same helper the slot generator uses, so the published value always
+ *   matches the slots a patient can actually book.
+ *
+ * @param {object} doctor a doctor document (or a plain object)
+ * @returns {object} the public payload
+ */
+const publicDoctorPayload = (doctor) => {
+    const plain = (doctor && typeof doctor.toJSON === 'function')
+        ? doctor.toJSON()
+        : { ...doctor };
+    delete plain.contact;
+    delete plain.userId;
+    delete plain.verifiedBy;
+
+    // --- the public availability surface ----------------------------------
+    plain.availability = Array.isArray(plain.availability) ? plain.availability : [];
+    plain.weeklyWorkingHours = (Array.isArray(plain.weeklyWorkingHours)
+        ? plain.weeklyWorkingHours
+        : []).map((entry) => ({
+        day: entry.day,
+        start: entry.start,
+        end: entry.end,
+    }));
+    plain.timeZone = typeof plain.timeZone === 'string' && plain.timeZone.trim()
+        ? plain.timeZone
+        : null;
+    plain.slotDurationMinutes = getSlotDurationMinutes(plain);
+
+    return plain;
+};
+
+// ---------------------------------------------------------------------------
 // Medicines (products)
 // ---------------------------------------------------------------------------
+
+/**
+ * Escapes the REGEX metacharacters of a literal string.
+ *
+ * The category filter is expressed as a regular expression so the comparison
+ * can be case-insensitive, but the value the visitor supplied is a LITERAL
+ * category name and never a pattern. Every metacharacter is therefore escaped
+ * before the value is placed into the expression, so a category such as
+ * `Pain Relief (Rx)` can never be read as a capture group and a category such
+ * as `C++` can never be read as a quantifier.
+ *
+ * @param {string} value
+ * @returns {string} the value, safe to embed in a regular expression
+ */
+const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** GET /medicine_info - paginated catalogue with filters. */
 router.get('/medicine_info', paginationValidation, handleValidation, async (req, res) => {
@@ -54,7 +148,34 @@ router.get('/medicine_info', paginationValidation, handleValidation, async (req,
             query.price = { $gte: Number(minPrice), $lte: Number(maxPrice) };
         }
         if (minExcellentReview) query.excellent_review_percent = { $gte: Number(minExcellentReview) };
-        if (category) query.category = category;
+        // The CATEGORY filter.
+        //
+        // It used to be a plain equality comparison (`query.category = category`),
+        // which is CASE SENSITIVE: a visitor who selected "Pain Relief" saw an
+        // empty catalogue whenever the stored value was spelled with a
+        // different casing.
+        //
+        // The comparison is now an ANCHORED, CASE-INSENSITIVE exact match. It
+        // still matches the WHOLE category and nothing else, so "Pain" never
+        // matches "Pain Relief" and "Pain Relief Extra" never matches
+        // "Pain Relief". The supplied value is escaped first, so it is always
+        // treated as a literal category name and never as a pattern.
+        //
+        // A repeated `category` parameter arrives as an ARRAY (Express parses
+        // `?category=a&category=b` into `['a', 'b']`), so the alternatives are
+        // combined into a single expression - the same OR behaviour the
+        // previous equality comparison had. An omitted or empty category still
+        // adds NO restriction at all.
+        if (category) {
+            const requestedCategories = (Array.isArray(category) ? category : [category])
+                .filter((value) => typeof value === 'string' && value.trim() !== '');
+            if (requestedCategories.length) {
+                const pattern = requestedCategories
+                    .map((value) => `^${escapeRegExp(value.trim())}$`)
+                    .join('|');
+                query.category = { $regex: pattern, $options: 'i' };
+            }
+        }
         if (top_rated !== undefined) query.top_rated = top_rated === 'true';
 
         let sortOption = {};
@@ -340,7 +461,33 @@ router.get('/doctor_info', paginationValidation, handleValidation, async (req, r
         }
         if (minRating) query.rating = { $gte: Number(minRating) };
         if (specializations) query.specializations = { $regex: specializations, $options: 'i' };
-        if (availability) query.availability = { $in: [availability] };
+
+        // The AVAILABILITY filter.
+        //
+        // It used to match ONLY the legacy `availability` array (the weekday
+        // names). The doctor dashboard writes the canonical
+        // `weeklyWorkingHours` list instead, so a doctor who configured their
+        // schedule in the dashboard was INVISIBLE to this filter even though
+        // the public catalogue displayed their schedule.
+        //
+        // The condition therefore accepts BOTH representations of "works on
+        // this weekday". It is added as an `$and` clause, because
+        // `publicDoctorFilter()` contributes its own top-level `$or` and a
+        // second top-level `$or` would silently replace it.
+        const catalogueFilter = {
+            ...query,
+            ...publicDoctorFilter(),
+        };
+        if (availability) {
+            catalogueFilter.$and = [
+                {
+                    $or: [
+                        { availability: { $in: [availability] } },
+                        { 'weeklyWorkingHours.day': availability },
+                    ],
+                },
+            ];
+        }
 
         let sortOption = {};
         if (sort === 'fee-asc') sortOption.consultation_fee = 1;
@@ -348,14 +495,14 @@ router.get('/doctor_info', paginationValidation, handleValidation, async (req, r
         else if (sort === 'rating-desc') sortOption.rating = -1;
 
         const skip = (Number(page) - 1) * Number(limit);
-        const doctors = await Doctor.find({ ...query, ...publicDoctorFilter() })
+        const doctors = await Doctor.find(catalogueFilter)
             .sort(sortOption)
             .skip(skip)
             .limit(Number(limit));
-        const total = await Doctor.countDocuments({ ...query, ...publicDoctorFilter() });
+        const total = await Doctor.countDocuments(catalogueFilter);
 
         return res.json({
-            doctors,
+            doctors: doctors.map(publicDoctorPayload),
             total,
             page: Number(page),
             pages: Math.ceil(total / Number(limit)),
@@ -378,7 +525,7 @@ router.get('/doctor_info/search', async (req, res) => {
             ...publicDoctorFilter(),
         });
         console.log(`Search results for "${q}":`, doctors.length);
-        return res.json(doctors);
+        return res.json(doctors.map(publicDoctorPayload));
     } catch (err) {
         console.error('Error searching doctors:', err);
         return res.status(500).json({ error: 'Error searching doctors' });
@@ -399,7 +546,7 @@ router.get('/doctor_info/:id', async (req, res) => {
             return res.status(404).json({ error: 'Doctor not found' });
         }
         console.log(`Fetched doctor: ${doctor.name}`);
-        return res.json(doctor);
+        return res.json(publicDoctorPayload(doctor));
     } catch (err) {
         console.error('Error fetching doctor:', err);
         return res.status(500).json({ error: 'Error fetching doctor' });

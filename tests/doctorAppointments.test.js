@@ -48,12 +48,20 @@ const createAppointment = (profile, {
     time = '10:00',
     status = 'Pending',
     email = 'patient@example.com',
+    appointmentStatus = undefined,
+    paymentStatus = undefined,
 } = {}) => Appointment.create({
     doctorId: profile._id,
     userEmail: email,
     date,
     time,
     status,
+    // The canonical lifecycle state. It is left unset for a legacy appointment,
+    // which then reports `null`.
+    ...(appointmentStatus ? { appointmentStatus } : {}),
+    // The canonical payment state. It is left unset for a legacy appointment,
+    // which then reports `null`.
+    ...(paymentStatus ? { paymentStatus } : {}),
 });
 
 describe('Doctor appointments - listing', () => {
@@ -345,6 +353,146 @@ describe('Doctor appointments - listing', () => {
         const response = await asUser(app, doctor.token).get('/doctor/appointments');
         expect(response.status).toBe(403);
         expect(response.body.error).toMatch(/not approved/i);
+    });
+});
+
+describe('Doctor appointments - payment status', () => {
+    test('the payment status is returned and is never inferred from the booking status', async () => {
+        const doctor = await createDoctor({ email: 'doc-paymentstatus@example.com' });
+
+        const paid = await createAppointment(doctor.profile, {
+            date: dayFromNow(1), time: '09:00', paymentStatus: 'paid',
+        });
+        await createAppointment(doctor.profile, {
+            date: dayFromNow(2), time: '10:00', paymentStatus: 'pending',
+        });
+        // A legacy appointment has no payment state at all, but its booking
+        // status says 'Paid'. The payment status must NOT be derived from it.
+        const legacy = await createAppointment(doctor.profile, {
+            date: dayFromNow(3), time: '11:00', status: 'Paid',
+        });
+
+        const response = await asUser(app, doctor.token).get('/doctor/appointments');
+
+        expect(response.status).toBe(200);
+        const [first, second, third] = response.body.appointments;
+        expect(first.paymentStatus).toBe('paid');
+        expect(second.paymentStatus).toBe('pending');
+        expect(third.paymentStatus).toBeNull();
+        // The booking status and the payment status are separate concepts.
+        expect(third.status).toBe('Paid');
+        expect(third.paymentStatus).toBeNull();
+
+        // The single appointment route returns the same payment state.
+        const detail = await asUser(app, doctor.token)
+            .get(`/doctor/appointments/${paid._id}`);
+        expect(detail.status).toBe(200);
+        expect(detail.body.paymentStatus).toBe('paid');
+
+        const legacyDetail = await asUser(app, doctor.token)
+            .get(`/doctor/appointments/${legacy._id}`);
+        expect(legacyDetail.status).toBe(200);
+        expect(legacyDetail.body.paymentStatus).toBeNull();
+
+        // No Stripe reference or customer payment detail is disclosed.
+        const listed = response.body.appointments[0];
+        expect(listed.stripeCheckoutSessionId).toBeUndefined();
+        expect(listed.stripePaymentIntentId).toBeUndefined();
+        expect(listed.stripeCheckoutUrl).toBeUndefined();
+    });
+});
+
+describe('Doctor appointments - canonical booking status', () => {
+    test('the list reports the actual canonical booking status', async () => {
+        const doctor = await createDoctor({ email: 'doc-bookingstatus-list@example.com' });
+
+        await createAppointment(doctor.profile, {
+            date: dayFromNow(1), time: '09:00', appointmentStatus: 'Reserved',
+        });
+        await createAppointment(doctor.profile, {
+            date: dayFromNow(2), time: '10:00', appointmentStatus: 'Confirmed',
+        });
+
+        const response = await asUser(app, doctor.token).get('/doctor/appointments');
+
+        expect(response.status).toBe(200);
+        const [first, second] = response.body.appointments;
+        expect(first.appointmentStatus).toBe('Reserved');
+        expect(second.appointmentStatus).toBe('Confirmed');
+    });
+
+    test('a CONFIRMED appointment is reported as confirmed while the legacy status stays Pending', async () => {
+        const doctor = await createDoctor({ email: 'doc-bookingstatus-confirmed@example.com' });
+
+        // The state the VERIFIED Stripe webhook produces: the canonical
+        // lifecycle state is 'Confirmed' and the payment is 'paid', while the
+        // legacy `status` field is deliberately left untouched.
+        const appointment = await createAppointment(doctor.profile, {
+            date: dayFromNow(1), time: '09:00',
+            status: 'Pending',
+            appointmentStatus: 'Confirmed',
+            paymentStatus: 'paid',
+        });
+
+        const list = await asUser(app, doctor.token).get('/doctor/appointments');
+        expect(list.status).toBe(200);
+        expect(list.body.appointments[0].appointmentStatus).toBe('Confirmed');
+        // The legacy field is NOT rewritten by the payment transition.
+        expect(list.body.appointments[0].status).toBe('Pending');
+        expect(list.body.appointments[0].paymentStatus).toBe('paid');
+
+        const detail = await asUser(app, doctor.token)
+            .get(`/doctor/appointments/${appointment._id}`);
+        expect(detail.status).toBe(200);
+        expect(detail.body.appointmentStatus).toBe('Confirmed');
+        expect(detail.body.status).toBe('Pending');
+        expect(detail.body.paymentStatus).toBe('paid');
+    });
+
+    test('a LEGACY appointment without a lifecycle state reports null', async () => {
+        const doctor = await createDoctor({ email: 'doc-bookingstatus-legacy@example.com' });
+
+        const legacy = await createAppointment(doctor.profile, {
+            date: dayFromNow(1), time: '09:00', status: 'Paid',
+        });
+
+        const list = await asUser(app, doctor.token).get('/doctor/appointments');
+        expect(list.status).toBe(200);
+        expect(list.body.appointments[0].appointmentStatus).toBeNull();
+
+        const detail = await asUser(app, doctor.token)
+            .get(`/doctor/appointments/${legacy._id}`);
+        expect(detail.status).toBe(200);
+        expect(detail.body.appointmentStatus).toBeNull();
+        // The legacy field and the payment state are untouched.
+        expect(detail.body.status).toBe('Paid');
+        expect(detail.body.paymentStatus).toBeNull();
+    });
+
+    test('the booking status is never derived from the payment status', async () => {
+        const doctor = await createDoctor({ email: 'doc-bookingstatus-independent@example.com' });
+
+        // A PAID appointment that was never confirmed must not report a
+        // canonical booking state.
+        await createAppointment(doctor.profile, {
+            date: dayFromNow(1), time: '09:00',
+            status: 'Paid', paymentStatus: 'paid',
+        });
+        // A reserved appointment with a pending payment must not report a
+        // confirmed booking state either.
+        await createAppointment(doctor.profile, {
+            date: dayFromNow(2), time: '10:00',
+            appointmentStatus: 'Reserved', paymentStatus: 'pending',
+        });
+
+        const response = await asUser(app, doctor.token).get('/doctor/appointments');
+
+        expect(response.status).toBe(200);
+        const [first, second] = response.body.appointments;
+        expect(first.appointmentStatus).toBeNull();
+        expect(first.paymentStatus).toBe('paid');
+        expect(second.appointmentStatus).toBe('Reserved');
+        expect(second.paymentStatus).toBe('pending');
     });
 });
 

@@ -38,7 +38,7 @@ const crypto = require('crypto');
 const { Appointment, Doctor, DoctorDayCapacity, RefundAttempt } = require('../models');
 const { runInTransaction } = require('./transaction');
 const { toCents, CURRENCY } = require('./money');
-const { getStripeClient, readStripeConfig } = require('./stripeClient');
+const { getStripeClient, readStripeConfig, withQueryParam } = require('./stripeClient');
 const {
     AvailabilityError,
     getDoctorTimeZone,
@@ -486,7 +486,12 @@ const buildCheckoutSessionRequest = (appointment, context) => ({
     }],
     // The session expires together with the slot reservation.
     expires_at: Math.floor((appointment.reservationExpiresAt || new Date()).getTime() / 1000),
-    success_url: context.successUrl,
+    // The APPOINTMENT success route carries the appointment id as a query
+    // parameter, so the return page can identify the appointment even when
+    // the browser storage did not survive the Stripe redirect. The parameter
+    // is a correlation hint ONLY - it is never proof of a payment, and the
+    // webhook stays the authoritative source of a successful payment.
+    success_url: withQueryParam(context.successUrl, 'appointmentId', appointment._id),
     cancel_url: context.cancelUrl,
     client_reference_id: String(appointment._id),
     metadata: buildSessionMetadata(appointment),
@@ -512,7 +517,15 @@ const ensureCheckoutSession = async (appointment, doctor) => {
         };
     }
 
-    const { successUrl, cancelUrl } = readStripeConfig({ requireSecretKey: true, requireUrls: true });
+    // The redirect URLs are the APPOINTMENT ones. The business type is
+    // explicit, so a missing appointment specific configuration is an ERROR
+    // and the legacy shared variables are never used - an appointment can
+    // never be sent back to the medicine order return route.
+    const { successUrl, cancelUrl } = readStripeConfig({
+        requireSecretKey: true,
+        requireUrls: true,
+        businessType: 'appointment',
+    });
     const client = getStripeClient();
 
     const request = buildCheckoutSessionRequest(appointment, {

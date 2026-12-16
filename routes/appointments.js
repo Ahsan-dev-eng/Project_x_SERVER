@@ -9,6 +9,7 @@ const {
     paginationValidation,
     appointmentCreateValidation,
     appointmentUpdateValidation,
+    appointmentInvoiceParamValidation,
 } = require('../middleware/validators');
 const {
     appointmentPayload,
@@ -16,6 +17,9 @@ const {
     createAppointment,
     cancelAppointmentByOwner,
     completeAppointmentByOwner,
+    getAppointmentInvoice,
+    downloadAppointmentInvoice,
+    retryAppointmentInvoice,
 } = require('../controllers/appointments');
 
 const router = express.Router();
@@ -50,6 +54,63 @@ router.post(
     appointmentCreateValidation,
     handleValidation,
     createAppointment
+);
+
+/**
+ * GET /appointments/invoice/:appointmentId
+ *
+ * The invoice metadata of one appointment.
+ *
+ * The caller must be the PATIENT of the appointment. The stored `userId` is
+ * the authority and the stored `userEmail` is the fallback for a legacy
+ * booking, so a doctor - or any other patient - is refused with a 403.
+ *
+ * The response NEVER contains a storage key, a bucket name, a storage
+ * provider or a storage URL. The `downloadUrl` is an application endpoint.
+ *
+ * These routes are registered BEFORE the generic `/appointments/:id` and
+ * `/appointments/:userEmail` routes, so an invoice path can never be read as
+ * an appointment id or as an email address.
+ */
+router.get(
+    '/appointments/invoice/:appointmentId',
+    requireOwnerOrAdmin,
+    appointmentInvoiceParamValidation,
+    handleValidation,
+    getAppointmentInvoice
+);
+
+/**
+ * GET /appointments/invoice/:appointmentId/download
+ *
+ * Streams the published invoice PDF from the private Supabase bucket.
+ *
+ * Only a COMPLETED invoice is downloadable. The bytes are streamed through the
+ * backend, so no public URL and no signed URL is ever produced.
+ */
+router.get(
+    '/appointments/invoice/:appointmentId/download',
+    requireOwnerOrAdmin,
+    appointmentInvoiceParamValidation,
+    handleValidation,
+    downloadAppointmentInvoice
+);
+
+/**
+ * POST /admin/invoices/:appointmentId/retry
+ *
+ * The administrator recovery of a missing or failed invoice.
+ *
+ * It NEVER reprocesses the Stripe payment and it NEVER changes the
+ * appointment's lifecycle or payment state. It only regenerates the PDF of an
+ * appointment that is ALREADY confirmed and paid.
+ */
+router.post(
+    '/admin/invoices/:appointmentId/retry',
+    requireAdmin,
+    appointmentInvoiceParamValidation,
+    handleValidation,
+    retryAppointmentInvoice
 );
 
 /** GET /appointments - every appointment. Admin only. */
@@ -108,7 +169,20 @@ router.get('/appointments/:userEmail', requireOwnerOrAdmin, async (req, res) => 
         if (!req.isAdmin && userEmail !== req.user.email) {
             return res.status(403).json({ error: 'Unauthorized to access appointments for this email' });
         }
-        const appointments = await Appointment.find({ userEmail })
+
+        // The PATIENT list is the ACTIVE list: a CANCELLED appointment is
+        // hidden from it. The ADMIN list stays unfiltered, so a cancelled
+        // appointment remains available to an administrator.
+        //
+        // ONLY the 'Cancelled' lifecycle state is excluded. Every other state
+        // (Reserved, Confirmed, Completed, Expired) and every LEGACY
+        // appointment - one without the canonical `appointmentStatus` - stays
+        // visible, because `$ne` also matches an absent field.
+        const filter = req.isAdmin
+            ? { userEmail }
+            : { userEmail, appointmentStatus: { $ne: 'Cancelled' } };
+
+        const appointments = await Appointment.find(filter)
             .populate('doctorId', 'name consultation_fee');
         console.log(`Fetched ${appointments.length} appointments for ${userEmail}`);
         return res.json(appointments.map((item) => appointmentPayload(item)));

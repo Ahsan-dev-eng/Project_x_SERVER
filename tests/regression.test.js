@@ -24,6 +24,71 @@ describe('Regression - existing routes', () => {
         }
     });
 
+    /**
+     * The medicine catalogue CATEGORY filter.
+     *
+     * `GET /medicine_info` is PUBLIC, so a guest and an authenticated visitor
+     * reach the SAME filtering logic. One set of tests therefore covers both
+     * states - there is no duplicate authenticated suite.
+     */
+    describe('the medicine catalogue category filter', () => {
+        // The shared fixture. `tests/setup.js` empties every collection after
+        // each test, so the medicines are re-created before each one of them.
+        beforeEach(async () => {
+            await Medicine.create({ medicine_name: 'Cat Pain A', price: 10, category: 'Pain Relief' });
+            await Medicine.create({ medicine_name: 'Cat Pain B', price: 20, category: 'Pain Relief' });
+            await Medicine.create({ medicine_name: 'Cat Extra', price: 30, category: 'Pain Relief Extra' });
+            await Medicine.create({ medicine_name: 'Cat Rx', price: 40, category: 'Pain Relief (Rx)' });
+        });
+
+        test('matches the exact category with any casing', async () => {
+            for (const requested of ['Pain Relief', 'pain relief', 'PAIN RELIEF']) {
+                const response = await anon(app)
+                    .get(`/medicine_info?category=${encodeURIComponent(requested)}`);
+                expect(response.status).toBe(200);
+                expect(response.body.total).toBe(2);
+                expect(response.body.medicines.map((m) => m.medicine_name).sort())
+                    .toEqual(['Cat Pain A', 'Cat Pain B']);
+            }
+        });
+
+        test('does not match a partial category name', async () => {
+            // "Pain" is only the START of "Pain Relief" - it must not match it.
+            const partial = await anon(app).get('/medicine_info?category=Pain');
+            expect(partial.status).toBe(200);
+            expect(partial.body.total).toBe(0);
+            expect(partial.body.medicines).toEqual([]);
+
+            // "Pain Relief" is only the START of "Pain Relief Extra" - it must
+            // not match that one either.
+            const exact = await anon(app).get('/medicine_info?category=Pain%20Relief');
+            expect(exact.status).toBe(200);
+            expect(exact.body.total).toBe(2);
+            expect(exact.body.medicines.map((m) => m.medicine_name).sort())
+                .toEqual(['Cat Pain A', 'Cat Pain B']);
+        });
+
+        test('treats a category with regex metacharacters as a literal name', async () => {
+            // An unescaped "(Rx)" would be an invalid pattern, so the route
+            // would answer 500 instead of the one matching medicine.
+            const response = await anon(app)
+                .get(`/medicine_info?category=${encodeURIComponent('Pain Relief (Rx)')}`);
+            expect(response.status).toBe(200);
+            expect(response.body.total).toBe(1);
+            expect(response.body.medicines[0].medicine_name).toBe('Cat Rx');
+        });
+
+        test('an omitted or empty category still returns every medicine', async () => {
+            const omitted = await anon(app).get('/medicine_info');
+            expect(omitted.status).toBe(200);
+            expect(omitted.body.total).toBe(4);
+
+            const empty = await anon(app).get('/medicine_info?category=');
+            expect(empty.status).toBe(200);
+            expect(empty.body.total).toBe(4);
+        });
+    });
+
     test('the doctor catalogue still returns the { doctors } envelope', async () => {
         await Doctor.create({
             name: 'Dr Catalogue', specializations: 'General Medicine', consultation_fee: 100,
@@ -188,6 +253,12 @@ describe('Regression - existing routes', () => {
         process.env.STRIPE_WEBHOOK_SECRET = 'whsec_test_regression_dummy_secret';
         process.env.STRIPE_SUCCESS_URL = 'https://app.test/appointments/success';
         process.env.STRIPE_CANCEL_URL = 'https://app.test/appointments/cancel';
+    // The Checkout redirect URLs are PER BUSINESS TYPE. An appointment uses the
+    // APPOINTMENT pair, so it can never be sent back to the medicine order
+    // return route.
+    process.env.STRIPE_APPOINTMENT_SUCCESS_URL = 'https://app.test/appointments/success';
+    process.env.STRIPE_APPOINTMENT_CANCEL_URL = 'https://app.test/appointments/cancel';
+
         require('../services/stripeClient').resetStripeClient();
         Stripe.reset();
         Stripe.__sessions.create.mockImplementation(async (params) => ({

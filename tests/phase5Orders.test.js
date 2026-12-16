@@ -1,5 +1,5 @@
 const app = require('../index');
-const { Order, Medicine, Cart, User } = require('../models');
+const { Order, Medicine, Cart, User, InventoryAuditLog } = require('../models');
 const { createPatient, createAdmin, anon, asUser } = require('./helpers');
 const { toCents, formatCents, MoneyError } = require('../services/money');
 const { placeCodOrder, cancelCodOrder } = require('../services/orderService');
@@ -691,6 +691,37 @@ describe('Phase 5 - inventory dispatch consumption', () => {
         expect(stored.reservationStatus).toBe('consumed');
         // The payment state is untouched.
         expect(stored.paymentStatus).toBe('pending');
+    });
+
+    test('a pending order can be shipped directly without confirming it first', async () => {
+        const { user, token } = await createPatient();
+        const admin = await createAdmin();
+        const medicine = await createMedicine({ onHand: 25 });
+        const order = await placeOrder(token, user.email, medicine, 3);
+
+        const response = await asUser(app, admin.token)
+            .put(`/orders/${order._id}`).send({ fulfillmentStatus: 'shipped' });
+        expect(response.status).toBe(200);
+        expect(response.body.fulfillmentStatus).toBe('shipped');
+
+        const after = await Medicine.findById(medicine._id).lean();
+        expect(after.onHand).toBe(22);
+        expect(after.reservedStock).toBe(0);
+
+        const stored = await Order.findById(order._id).lean();
+        expect(stored.fulfillmentStatus).toBe('shipped');
+        expect(stored.reservationStatus).toBe('consumed');
+        // Updating fulfillment never marks or otherwise changes the payment.
+        expect(stored.paymentStatus).toBe('pending');
+
+        const audit = await InventoryAuditLog.findOne({
+            medicineId: medicine._id,
+            action: 'consume',
+        }).lean();
+        expect(audit).toBeTruthy();
+        expect(audit.reason).toBe('Order dispatched');
+        expect(audit.previousReserved).toBe(3);
+        expect(audit.newReserved).toBe(0);
     });
 
     test('a repeated shipping request does not consume the stock twice', async () => {

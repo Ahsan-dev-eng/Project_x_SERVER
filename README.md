@@ -362,8 +362,15 @@ live-mode fallback.
 | --- | --- |
 | `STRIPE_SECRET_KEY` | The test-mode secret API key. It must start with `sk_test_`. |
 | `STRIPE_WEBHOOK_SECRET` | The signing secret of the webhook endpoint. |
-| `STRIPE_SUCCESS_URL` | Absolute http(s) URL the customer returns to after paying. |
-| `STRIPE_CANCEL_URL` | Absolute http(s) URL the customer returns to after cancelling. |
+| `STRIPE_ORDER_SUCCESS_URL` | Absolute http(s) URL a medicine-order customer returns to after paying. |
+| `STRIPE_ORDER_CANCEL_URL` | Absolute http(s) URL a medicine-order customer returns to after cancelling. |
+| `STRIPE_APPOINTMENT_SUCCESS_URL` | Absolute http(s) URL an appointment patient returns to after paying. |
+| `STRIPE_APPOINTMENT_CANCEL_URL` | Absolute http(s) URL an appointment patient returns to after cancelling. |
+
+The Checkout redirect URLs are **per business type**: a medicine order returns to
+the order return routes and a doctor appointment returns to the appointment
+return routes. A shared pair would send every medicine order back to the
+appointment success route, so the two flows use separate variables.
 
 None of them are required for cash-on-delivery orders or for the rest of the
 backend. Copy `.env.example` to `.env.local` and fill the values in.
@@ -443,7 +450,7 @@ See `.env.example` for the full list. The most important ones:
 | --- | --- |
 | `MONGODB_URI` | MongoDB Atlas connection string |
 | `JWT_SECRET` | Secret for the legacy session JWTs (min. 32 chars) |
-| `API_KEY` | Gemini API key for `/chat` |
+| `API_KEY` | Gemini API key for `/chat` (the Medibot assistant) |
 | `CLIENT_ORIGIN` | Comma-separated list of allowed browser origins |
 | `GOOGLE_APPLICATION_CREDENTIALS` | Path to the service account key file |
 | `FIREBASE_SERVICE_ACCOUNT` | Service account JSON (deployment alternative) |
@@ -452,3 +459,25 @@ See `.env.example` for the full list. The most important ones:
 | `SUPABASE_STORAGE_BUCKET` | Private bucket for medical documents (`health-records`) |
 | `PORT` | HTTP port (defaults to `3001`) |
 | `TRUST_PROXY` | Number of proxy hops to trust for client IPs |
+
+### MediBot (the `/chat` assistant)
+
+`POST /chat` is served by `routes/assistant.js`, which delegates every call
+to the Gemini provider in `services/geminiProvider.js`. That module owns:
+
+- **the model names** - `gemini-3.5-flash-lite` (primary) and
+  `gemini-4-hydrogen` (fallback). Both are currently listed by the Gemini API
+  with `generateContent` in their `supportedGenerationMethods`. The previous
+  pair, `gemini-1.5-flash` and `gemini-pro`, was **retired by Google** and
+  answered `404 Not Found ... is not found for API version v1beta` on every
+  request, which is what produced the "Invalid or unavailable model specified"
+  message in the chatbot.
+- **the error classification** - an invalid API key, a retired model, an
+  exhausted quota, a saturated model and a network failure are each reported
+  with their own status code and their own safe, user-facing message. The
+  chatbot user never sees a provider URL, an SDK stack trace or the API key.
+
+The fallback model is only attempted when the failure is scoped to the primary
+model (a retired model id, or a model that is temporarily saturated). An
+invalid key, an exhausted quota and a network failure fail for the whole
+project, so they are answered immediately instead of wasting a second request.

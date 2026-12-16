@@ -37,6 +37,7 @@
     "mongodb": "^6.18.0",
     "mongoose": "^8.17.1",
     "multer": "^2.5.0",
+    "pdfkit": "^0.13.0",
     "stripe": "^18.0.0"
   },
   "devDependencies": {

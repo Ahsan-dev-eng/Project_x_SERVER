@@ -30,7 +30,7 @@ const {
     normalizeCartLines,
     priceOrderLines,
 } = require('./orderService');
-const { getStripeClient, readStripeConfig } = require('./stripeClient');
+const { getStripeClient, readStripeConfig, withQueryParam } = require('./stripeClient');
 const {
     STRIPE_BUSINESS_TYPE,
     checkoutIdempotencyKey,
@@ -307,7 +307,12 @@ const buildCheckoutSessionRequest = (order, urls) => ({
     line_items: buildSessionLineItems(order),
     // The session expires together with the stock reservation.
     expires_at: Math.floor((order.reservationExpiresAt || new Date()).getTime() / 1000),
-    success_url: urls.successUrl,
+    // The ORDER success route carries the order id as a query parameter, so
+    // the return page can identify the order even when the browser storage
+    // did not survive the Stripe redirect. The parameter is a correlation
+    // hint ONLY - it is never proof of a payment, and the webhook stays the
+    // authoritative source of a successful payment.
+    success_url: withQueryParam(urls.successUrl, 'orderId', order._id),
     cancel_url: urls.cancelUrl,
     client_reference_id: String(order._id),
     metadata: buildSessionMetadata(order),
@@ -333,7 +338,15 @@ const ensureCheckoutSession = async (order) => {
         };
     }
 
-    const { successUrl, cancelUrl } = readStripeConfig({ requireSecretKey: true, requireUrls: true });
+    // The redirect URLs are the ORDER ones. The business type is explicit, so
+    // a missing order specific configuration is an ERROR and the legacy shared
+    // variables are never used - a medicine order can never be sent back to
+    // the appointment return route.
+    const { successUrl, cancelUrl } = readStripeConfig({
+        requireSecretKey: true,
+        requireUrls: true,
+        businessType: 'order',
+    });
     const client = getStripeClient();
 
     const request = buildCheckoutSessionRequest(order, { successUrl, cancelUrl });

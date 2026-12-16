@@ -178,6 +178,12 @@ describe('Phase 4 - appointment Stripe webhook', () => {
         process.env.STRIPE_WEBHOOK_SECRET = TEST_WEBHOOK_SECRET;
         process.env.STRIPE_SUCCESS_URL = TEST_SUCCESS_URL;
         process.env.STRIPE_CANCEL_URL = TEST_CANCEL_URL;
+        // The Checkout redirect URLs are PER BUSINESS TYPE. An appointment uses
+        // the APPOINTMENT pair, so it can never be sent back to the medicine
+        // order return route.
+        process.env.STRIPE_APPOINTMENT_SUCCESS_URL = TEST_SUCCESS_URL;
+        process.env.STRIPE_APPOINTMENT_CANCEL_URL = TEST_CANCEL_URL;
+
         require('../services/stripeClient').resetStripeClient();
     });
 
@@ -407,6 +413,12 @@ describe('Phase 4 - appointment expiry reconciliation', () => {
         process.env.STRIPE_WEBHOOK_SECRET = TEST_WEBHOOK_SECRET;
         process.env.STRIPE_SUCCESS_URL = TEST_SUCCESS_URL;
         process.env.STRIPE_CANCEL_URL = TEST_CANCEL_URL;
+        // The Checkout redirect URLs are PER BUSINESS TYPE. An appointment uses
+        // the APPOINTMENT pair, so it can never be sent back to the medicine
+        // order return route.
+        process.env.STRIPE_APPOINTMENT_SUCCESS_URL = TEST_SUCCESS_URL;
+        process.env.STRIPE_APPOINTMENT_CANCEL_URL = TEST_CANCEL_URL;
+
         require('../services/stripeClient').resetStripeClient();
     });
 
@@ -506,6 +518,12 @@ describe('Phase 4 - appointment expiry edge cases', () => {
         process.env.STRIPE_WEBHOOK_SECRET = TEST_WEBHOOK_SECRET;
         process.env.STRIPE_SUCCESS_URL = TEST_SUCCESS_URL;
         process.env.STRIPE_CANCEL_URL = TEST_CANCEL_URL;
+        // The Checkout redirect URLs are PER BUSINESS TYPE. An appointment uses
+        // the APPOINTMENT pair, so it can never be sent back to the medicine
+        // order return route.
+        process.env.STRIPE_APPOINTMENT_SUCCESS_URL = TEST_SUCCESS_URL;
+        process.env.STRIPE_APPOINTMENT_CANCEL_URL = TEST_CANCEL_URL;
+
         require('../services/stripeClient').resetStripeClient();
     });
 
@@ -572,6 +590,12 @@ describe('Phase 4 - appointment late payment refund', () => {
         process.env.STRIPE_WEBHOOK_SECRET = TEST_WEBHOOK_SECRET;
         process.env.STRIPE_SUCCESS_URL = TEST_SUCCESS_URL;
         process.env.STRIPE_CANCEL_URL = TEST_CANCEL_URL;
+        // The Checkout redirect URLs are PER BUSINESS TYPE. An appointment uses
+        // the APPOINTMENT pair, so it can never be sent back to the medicine
+        // order return route.
+        process.env.STRIPE_APPOINTMENT_SUCCESS_URL = TEST_SUCCESS_URL;
+        process.env.STRIPE_APPOINTMENT_CANCEL_URL = TEST_CANCEL_URL;
+
         require('../services/stripeClient').resetStripeClient();
     });
 

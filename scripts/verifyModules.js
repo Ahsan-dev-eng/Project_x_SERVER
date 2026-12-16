@@ -48,6 +48,8 @@ const models = require(path.join(root, 'models'));
     // MediMart 2.0 - Phase 5
     'DoctorDayCapacity', 'WebhookEvent', 'RefundAttempt',
     'InventoryAuditLog', 'CleanupAuditLog',
+    // MediMart 2.0 - invoices
+    'AppointmentInvoice', 'MedicineOrderInvoice',
 ].forEach((name) => {
     if (!models[name]) problems.push(`models.${name} is undefined`);
 });
@@ -127,7 +129,7 @@ Object.keys(validators).forEach((name) => {
 });
 
 // --- controllers ----------------------------------------------------------
-const controllerFiles = ['healthRecords', 'consent', 'doctorRecords', 'doctorApplications', 'doctorDashboard', 'appointments', 'doctorAvailability'];
+const controllerFiles = ['healthRecords', 'consent', 'doctorRecords', 'doctorApplications', 'doctorDashboard', 'appointments', 'doctorAvailability', 'orders'];
 controllerFiles.forEach((name) => {
     const controller = require(path.join(root, 'controllers', name));
     if (!controller || typeof controller !== 'object') {
@@ -337,6 +339,50 @@ const appointmentReconciliation = require(path.join(root, 'services', 'appointme
 ].forEach((name) => {
     requireFunction('services/appointmentReconciliation', appointmentReconciliation[name], name);
 });
+
+// --- services/invoiceService -------------------------------------------------
+const invoiceService = require(path.join(root, 'services', 'invoiceService'));
+[
+    'buildInvoiceStorageKey', 'validateInvoiceStoragePath', 'formatAmount',
+    'renderInvoicePdf', 'ensureInvoiceRecord', 'claimGenerationAttempt',
+    'runGenerationAttempt', 'generateInvoice', 'generateInvoiceFromStripeEvent',
+    'downloadInvoicePdf',
+].forEach((name) => {
+    requireFunction('services/invoiceService', invoiceService[name], name);
+});
+if (typeof invoiceService.STALE_GENERATION_MS !== 'number' || invoiceService.STALE_GENERATION_MS <= 0) {
+    problems.push('services/invoiceService.STALE_GENERATION_MS is not a positive number');
+}
+if (!Array.isArray(invoiceService.APPOINTMENT_SUCCESS_EVENT_TYPES)
+    || !invoiceService.APPOINTMENT_SUCCESS_EVENT_TYPES.length) {
+    problems.push('services/invoiceService.APPOINTMENT_SUCCESS_EVENT_TYPES is not a non-empty array');
+}
+
+// --- services/medicineOrderInvoiceService ---------------------------------
+const medicineOrderInvoiceService = require(path.join(root, 'services', 'medicineOrderInvoiceService'));
+[
+    'buildOrderInvoiceNumber', 'buildOrderInvoiceStorageKey',
+    'validateOrderInvoiceStoragePath', 'formatOrderInvoiceAmount',
+    'orderInvoiceStatement', 'buildOrderInvoiceSnapshot', 'renderOrderInvoicePdf',
+    'ensureOrderInvoiceRecord', 'claimOrderInvoiceGeneration',
+    'runOrderInvoiceGeneration', 'ensureOrderInvoice', 'generateOrderInvoice',
+    'attemptOrderInvoice', 'generateOrderInvoiceFromStripeEvent',
+    'downloadOrderInvoicePdf',
+].forEach((name) => {
+    requireFunction('services/medicineOrderInvoiceService', medicineOrderInvoiceService[name], name);
+});
+if (typeof medicineOrderInvoiceService.STALE_GENERATION_MS !== 'number'
+    || medicineOrderInvoiceService.STALE_GENERATION_MS <= 0) {
+    problems.push('services/medicineOrderInvoiceService.STALE_GENERATION_MS is not a positive number');
+}
+if (!Array.isArray(medicineOrderInvoiceService.ORDER_SUCCESS_EVENT_TYPES)
+    || !medicineOrderInvoiceService.ORDER_SUCCESS_EVENT_TYPES.length) {
+    problems.push('services/medicineOrderInvoiceService.ORDER_SUCCESS_EVENT_TYPES is not a non-empty array');
+}
+if (typeof medicineOrderInvoiceService.STORAGE_PATH_PREFIX !== 'string'
+    || !medicineOrderInvoiceService.STORAGE_PATH_PREFIX) {
+    problems.push('services/medicineOrderInvoiceService.STORAGE_PATH_PREFIX is not a non-empty string');
+}
 
 // --- services/doctorCredentialService --------------------------------------
 

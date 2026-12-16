@@ -139,12 +139,25 @@ The doctor catalogue is public, but self-registration applicants are hidden unti
 
 | Method | Endpoint | Authentication | Required Role | Query / path | Success response |
 |---|---|---|---|---|---|
-| `GET` | `/doctor_info` | Public | — | Query: `search`, `minPrice`, `maxPrice`, `minRating`, `specializations` (case-insensitive substring), `availability`, `sort` (`fee-asc`, `fee-desc`, `rating-desc`), `page`, `limit`. Defaults: page `1`, limit `6`. | `200 { "doctors": [...], "total": <number>, "page": <number>, "pages": <number> }`. |
+| `GET` | `/doctor_info` | Public | — | Query: `search`, `minPrice`, `maxPrice`, `minRating`, `specializations` (case-insensitive substring), `availability` (a weekday name), `sort` (`fee-asc`, `fee-desc`, `rating-desc`), `page`, `limit`. Defaults: page `1`, limit `6`. | `200 { "doctors": [...], "total": <number>, "page": <number>, "pages": <number> }`. |
 | `GET` | `/doctor_info/search` | Public | — | Query: required `q` (case-insensitive doctor-name substring). | `200 [...]` with matching public doctor documents; no pagination envelope. |
 | `GET` | `/doctor_info/:id` | Public | — | Path: doctor-profile ObjectId. | `200` with the public doctor document. Invalid id is `400`; unavailable/unknown id is `404`. |
 | `GET` | `/doctor_info/specializations` | Public | — | None. | `200 [...]` with distinct specialization strings. This route is registered before `/doctor_info/:id`. |
 
 Public doctor documents expose the serialized public catalogue profile and include `specialization` and `specialty` aliases of `specializations`. Credential documents, the medical licence number, and `applicationSubmittedAt` are removed by the model's public serialization; other stored catalogue/profile fields follow the doctor model.
+
+#### The public availability surface
+
+The three public doctor endpoints (`GET /doctor_info`, `GET /doctor_info/search`, `GET /doctor_info/:id`) all carry the same availability information:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `weeklyWorkingHours` | `[{ "day": "<weekday>", "start": "HH:mm", "end": "HH:mm" }]` | The canonical weekly schedule the doctor configured in the dashboard (`PUT /doctor/availability`). Empty when no schedule is configured. |
+| `timeZone` | `string` or `null` | The doctor's stored IANA time-zone identifier. It stays `null` for a profile that never configured one — no zone is invented for the visitor. |
+| `slotDurationMinutes` | `number` | The effective length of one selectable appointment slot. |
+| `availability` | `string[]` | The LEGACY weekday-name array. It is passed through unchanged and is still empty for a doctor who configured their schedule in the dashboard, so a client that reads it must keep falling back to `weeklyWorkingHours`. |
+
+The `availability` query filter of `GET /doctor_info` matches a weekday name against BOTH representations of "works on that weekday": the legacy `availability` array and the `day` of a `weeklyWorkingHours` entry. A doctor who configured their schedule in the dashboard is therefore reachable through the directory filter.
 
 ## 4. Patient cart and medicine orders
 
@@ -248,7 +261,34 @@ The plural route is registered in this order: `GET /orders/:id` first, then the 
 
 `GET /orders/:id` returns a legacy-shaped summary and does not expose `paymentStatus`, `fulfillmentStatus`, `totalAmountCents`, or Stripe references. `GET /orders/:email` returns raw order documents, and the `GET /orders` Admin list also returns raw order documents; both therefore include the canonical fields.
 
-### 4.4 Cancel or update fulfillment
+### 4.4 Medicine order invoices
+
+A medicine order can have ONE invoice. It is created on the backend only and it never influences the payment state in any direction.
+
+| Method | Endpoint | Authentication | Required Role | Request | Success response |
+|---|---|---|---|---|---|
+| `GET` | `/orders/invoice/:orderId` | Bearer | Owner/Admin | Path: order ObjectId. | `200 { "invoiceId": "…", "invoiceNumber": "MO-…", "orderId": "…", "amountCents": <n>, "total": "…", "currency": "usd", "paymentMethod": "cod"\|"stripe", "paymentStatus": "pending"\|"paid"\|…, "paymentStatusLabel": "PENDING"\|"PAID"\|…, "generationStatus": "pending"\|"generating"\|"completed"\|"failed", "generatedAt": <iso>\|null, "orderDate": <iso>\|null, "downloadUrl": "/orders/invoice/<orderId>/download" }`. |
+| `GET` | `/orders/invoice/:orderId/download` | Bearer | Owner/Admin | Path: order ObjectId. | `200` with the PDF bytes (`Content-Type: application/pdf`, `Content-Disposition: attachment`). |
+| `POST` | `/admin/order-invoices/:orderId/retry` | Bearer | Admin | Path: order ObjectId; empty body. | `200 { "status": "completed", "orderId": "…", "invoiceId": "…", "invoiceNumber": "MO-…", "generationStatus": "completed", "paymentStatus": "…" }`. A concurrent attempt answers `202`. |
+
+Authorization:
+
+- The owner is the customer of the ORDER. The stored `customerId` is the authority and the stored `email` is the fallback for a legacy order. Another customer is refused with `403`; an unauthenticated request is `401`.
+- An administrator may read and download any invoice, exactly like the existing order read route.
+- The private storage key, the storage bucket, the storage provider and every storage URL are never exposed. The PDF is streamed through the authenticated backend endpoint.
+
+When an invoice exists:
+
+- A **Stripe** order receives one ONLY after the backend VERIFIED the payment through the Stripe webhook (or through the Stripe reconciliation worker, which verifies the Checkout Session against Stripe itself). A browser redirect never produces one, and an unpaid Stripe order never gets one. The invoice then states `PAID`.
+- A **COD** order receives one as soon as it is created. The invoice then states `PENDING`. When the administrator records the cash collection through `POST /orders/:id/mark-cod-paid`, the invoice is re-rendered and states `PAID`.
+- The reported `paymentStatus` is always the CURRENT authoritative state of the ORDER, so the metadata can never claim a state the order does not have. A published PDF that documents a state the order has moved past is re-rendered before it is streamed.
+- A legacy order (one without a `paymentMethod`) never has an invoice.
+
+Generation is idempotent: one invoice document per order is enforced by a unique index, and every generation attempt owns its own storage key, so two concurrent deliveries can never create two invoices and a stale attempt can never overwrite a newer one. An invoice failure NEVER changes the order's payment state and never fails the payment webhook; it is recorded on the invoice and recovered through the administrator retry endpoint or a later webhook delivery.
+
+The invoice PDF carries the MediMart business identity, the invoice number, the order reference, the invoice and order dates, the customer name, email and phone, the shipping address, a table of the ordered medicines with their quantities, unit prices and line totals, the subtotal, the grand total, the currency, the payment method, the payment status and the payment reference. A medicine order has no shipping charge, no discount and no tax - the order does not store them, so the invoice never invents them.
+
+### 4.5 Cancel or update fulfillment
 
 | Method | Endpoint | Authentication | Required Role | Request | Success response |
 |---|---|---|---|---|---|
@@ -284,6 +324,8 @@ This is the only way a COD order becomes paid. It changes only `paymentStatus` a
 ### 5.3 Backend Stripe capability (not approved medicine checkout)
 
 For completeness, the current `POST /orders` implementation also accepts `paymentMethod: "stripe"`. It creates a real Stripe Checkout Session, returns `stripeSessionId` and `checkoutUrl`, and initially has `paymentStatus: "pending"`. Only a verified Stripe webhook changes it to `paid`. Missing Stripe configuration is `503` with code `stripe/not-configured`; a Checkout API failure is `502` with `stripe/request-failed`. If Stripe creates a session but its association cannot be persisted, the current route returns the generic `500 { "error": "Error placing order" }`; it preserves the pending order/stock reservation so the same idempotency key can recover the session.
+
+**Checkout redirect URLs are per business type.** A medicine-order Checkout Session carries `success_url` = `STRIPE_ORDER_SUCCESS_URL` and `cancel_url` = `STRIPE_ORDER_CANCEL_URL`; a doctor appointment carries `success_url` = `STRIPE_APPOINTMENT_SUCCESS_URL` and `cancel_url` = `STRIPE_APPOINTMENT_CANCEL_URL`. A business-specific variable is never covered by the legacy shared `STRIPE_SUCCESS_URL` / `STRIPE_CANCEL_URL` pair: a missing one is a configuration error, not a silent redirect to the other business type's return route. A medicine order therefore returns to `/orders/payment/success` and an appointment returns to `/appointments/payment/success`.
 
 **Frontend requirement:** do not expose or call this medicine-order Stripe path. Medicine checkout must remain COD only. This backend capability is not product approval.
 
@@ -387,9 +429,17 @@ All appointment counters are scoped to the authenticated doctor's catalogue prof
 | Method | Endpoint | Authentication | Required Role | Request | Success response |
 |---|---|---|---|---|---|
 | `GET` | `/doctor/appointments` | Bearer | Doctor | Query: `page` (default `1`), `limit` (default `10`, maximum `100`), `status` (`Pending` or `Paid`, case-insensitive), `startDate` and `endDate` (inclusive `YYYY-MM-DD`), `sort` (`date_asc` default or `date_desc`). | `200 { "appointments": [...], "pagination": { "page": 1, "limit": 10, "total": 2, "totalPages": 1 } }`. |
-| `GET` | `/doctor/appointments/:id` | Bearer | Doctor | Path: appointment ObjectId. | `200` with `_id`, `doctorId`, `userEmail`, `date`, `time`, `status`, and `patient` (`{ "name", "email" }` or `null`). |
+| `GET` | `/doctor/appointments/:id` | Bearer | Doctor | Path: appointment ObjectId. | `200` with `_id`, `doctorId`, `userEmail`, `date`, `time`, `status`, `appointmentStatus`, `paymentStatus`, and `patient` (`{ "name", "email" }` or `null`). |
 
 The list is scoped to the authenticated doctor's catalogue profile. A doctor id in the query string cannot widen that scope. A malformed id is `400`; an appointment belonging to another doctor is returned as `404`, exactly like an unknown id.
+
+Both routes report the canonical `appointmentStatus` next to the legacy `status` field:
+
+| Field | Values | Meaning |
+|---|---|---|
+| `appointmentStatus` | `Reserved`, `Confirmed`, `Completed`, `Cancelled`, `Expired`, or `null` | The authoritative BOOKING state. It is written by the server only: a booking starts as `Reserved` and the verified Stripe webhook moves it to `Confirmed`. It is never derived from `status` or from `paymentStatus`, and an appointment that predates the lifecycle reports `null`. |
+| `status` | `Pending`, `Paid` | The LEGACY field. It keeps its historical meaning and is never written by the payment transition, so a canonically confirmed appointment still reports `Pending` here. |
+| `paymentStatus` | `pending`, `paid`, `failed`, `refunded`, `refund_pending`, or `null` | The canonical PAYMENT state, written only by the verified Stripe payment transition. It is never inferred from `status` or from `appointmentStatus`. |
 
 The `/doctor/appointments` routes are read-only. A Doctor can complete a canonical appointment through `PUT /appointments/:id/complete`, but there is no mutation under `/doctor/appointments` itself. The `patient` block contains only display name/email resolved from the stored appointment email; it contains no role, Firebase uid, or health-record data.
 
@@ -465,6 +515,7 @@ Appointment payment is canonical **Stripe only**:
 - An unavailable slot is `409` with `appointment/slot-not-available`; a full doctor-day is `409` with `appointment/day-full`; an invalid fee is `409` with `appointment/invalid-fee`.
 - A local time that does not exist because of a daylight-saving transition is `409` with `appointment/nonexistent-local-time`.
 - A Stripe Checkout API failure is `502` with `stripe/request-failed`. If Stripe creates a session but its association cannot be persisted, the response is `503` with `stripe/session-persistence-failed` and the appointment/capacity reservation is retained for recovery.
+- The Checkout Session carries `success_url` = `STRIPE_APPOINTMENT_SUCCESS_URL` and `cancel_url` = `STRIPE_APPOINTMENT_CANCEL_URL`, so an appointment returns to `/appointments/payment/success` and never to the medicine-order return route.
 - If Stripe is not configured, this canonical route currently reaches the generic error handler and returns `500 { "error": "Error creating appointment" }`; it does not return the `503` shape used by the medicine-order Stripe route.
 
 ### 8.3 Patient/Admin appointment reads and lifecycle
@@ -488,7 +539,26 @@ Cancellation rules:
 - A legacy appointment (no canonical `appointmentStatus`) cannot be cancelled through `PUT /appointments/:id/cancel`; it is `409` with `appointment/legacy-appointment`. It retains historical hard-delete behavior through `DELETE`.
 - Completion requires a canonical `Confirmed` and `paid` appointment; otherwise `409` with `appointment/not-completable`. Completed appointments keep consuming capacity.
 
-### 8.4 Legacy reschedule and payment compatibility
+### 8.4 Appointment invoices
+
+An invoice is the receipt of a **verified** appointment payment. It is created on the backend only, after the Stripe payment transaction has committed, and it never influences the payment state in any direction.
+
+| Method | Endpoint | Authentication | Required Role | Request | Success response |
+|---|---|---|---|---|---|
+| `GET` | `/appointments/invoice/:appointmentId` | Bearer | Owner/Admin | Path: appointment ObjectId. | `200 { "invoiceId": "…", "invoiceNumber": "…", "appointmentId": "…", "amountCents": <number>, "total": "<decimal>", "currency": "usd", "paymentReference": "<stripe session id>", "paymentStatus": "paid", "generationStatus": "pending\|generating\|completed\|failed", "generatedAt": <timestamp-or-null>, "downloadUrl": "/appointments/invoice/<id>/download" }`. |
+| `GET` | `/appointments/invoice/:appointmentId/download` | Bearer | Owner/Admin | Path: appointment ObjectId. | `200` streams the invoice PDF as an attachment with `Cache-Control: no-store, private`. |
+| `POST` | `/admin/invoices/:appointmentId/retry` | Bearer | Admin | Path: appointment ObjectId; empty body. | `200 { "status": "completed\|already-completed", "appointmentId": "…", "invoiceId": "…", "invoiceNumber": "…", "generationStatus": "completed" }`. A generation that is already running answers `202 { "status": "in-progress", … }`. |
+
+Invoice rules:
+
+- The invoice is resolved **through the appointment**. The caller must be the **patient** of that appointment: the stored `userId` is the authority and the stored `userEmail` is the fallback for a legacy booking. Another patient and a doctor are both refused with `403`. An administrator is allowed, which is the same exception the existing appointment read route grants.
+- The response **never** contains a storage key, a bucket name, a storage provider, a public URL or a signed URL. The `downloadUrl` is an application endpoint; the bytes are streamed through the backend from the private Supabase bucket.
+- Only a **completed** invoice is downloadable. An invoice that is still `pending`, `generating` or `failed` answers `409` with `invoice/not-ready`. An appointment without an invoice answers `404` with `invoice/not-found`.
+- `POST /admin/invoices/:appointmentId/retry` requires the `Admin` role. It verifies that the appointment is `Confirmed` **and** `paid`, and it never reprocesses the Stripe payment and never changes the appointment's lifecycle or payment state. An appointment that is not confirmed and paid answers `409` with `invoice/appointment-not-paid`.
+- There is exactly **one invoice per appointment**. A unique index on `appointmentId` enforces it, and the invoice number is the full appointment ObjectId hex string with its own unique index.
+- Every generation attempt owns a unique storage key (`invoices/<appointmentId>/<generationAttemptId>.pdf`). A reclaimed attempt can therefore never overwrite the PDF of a newer attempt, and an older attempt can never replace the published invoice.
+
+### 8.5 Legacy reschedule and payment compatibility
 
 `PUT /appointments/:id` is an Owner/Admin legacy reschedule endpoint. It requires JSON `date` (ISO date) and `time` (`HH:mm`), checks for an exact doctor/date/time duplicate, and returns `200 { "modifiedCount": 1 }`. A duplicate is `400 { "error": "This time slot is already booked. Please choose another time." }`.
 
@@ -503,7 +573,7 @@ Cancellation rules:
 
 That response is HTTP `409`. For a legacy appointment without `appointmentStatus`, the endpoint writes only the legacy `status: "Paid"` field and returns `200 { "modifiedCount": 1 }`. It does not establish canonical payment, does not confirm the appointment, and must not be used as the Stripe flow. This legacy behavior is separate from the canonical Stripe-only appointment flow.
 
-### 8.5 Stripe webhook
+### 8.6 Stripe webhook
 
 | Method | Endpoint | Authentication | Required Role | Request | Success response |
 |---|---|---|---|---|---|
@@ -514,6 +584,7 @@ That response is HTTP `409`. For a legacy appointment without `appointmentStatus
 - Invalid/missing signature: `400` with `webhook/invalid-signature`.
 - Verified event: `200 { "received": true, "status": "paid" }` for a settled payment; other implemented statuses include `awaiting-payment`, `released`, `duplicate`, `late-payment`, and `ignored`.
 - A retryable business failure is `500`; a rejected event is `400`; missing Stripe configuration is `503`.
+- An appointment invoice is generated **after** the payment transaction has committed, so an invoice failure can neither roll back nor delay the confirmed payment. A failed invoice never turns a successful payment webhook into a failure; it is recovered through `POST /admin/invoices/:appointmentId/retry` or by a later delivery of the same event.
 
 ## 9. Patient health profiles and records
 
@@ -640,7 +711,21 @@ MediBot uses a stricter gate than the ordinary patient routes:
 
 Authorization always uses the current MongoDB role/profile. A role in the request body, JWT claim, or Firebase custom claim cannot bypass it. A missing/invalid token is `401`; an invalid/empty message is `400`; an unavailable assistant provider is `503`; provider rate limiting is `429`.
 
-The implementation has focused authorization tests for MediBot, including pending applicants, rejected/suspended applicants, approved applicants, approved/unlinked Doctors, request-body role spoofing, and token-claim spoofing. This describes those tested cases; it is not a claim that every possible provider and configuration combination has comprehensive test coverage.
+The provider failures are classified separately so that an operator can tell them apart from the server log, while the chatbot user only ever receives a safe message:
+
+| Provider failure | Status | User-facing message |
+|---|---|---|
+| Missing `API_KEY` on the server | `503` | `Chat assistant is not configured on this server.` |
+| Invalid / rejected API key | `503` | `Chat assistant is temporarily unavailable due to a server configuration issue. Please contact support.` |
+| Retired or unsupported model id | `503` | `Chat assistant is temporarily unavailable. Please try again later.` |
+| Model temporarily saturated (provider `503`) | `503` | `Chat assistant is temporarily unavailable. Please try again later.` |
+| Provider quota exhausted | `429` | `Rate limit exceeded. Please try again later.` |
+| Provider unreachable / outage | `503` | `Chat assistant is temporarily unavailable due to a provider outage. Please try again later.` |
+| Anything else | `500` | `Error generating response. Please try again.` |
+
+A provider-side key problem is deliberately **not** answered with `401`: on this endpoint `401` means "your session token is invalid", and the frontend reacts to it by starting a session renewal. No response body ever contains the provider URL, an SDK stack trace or the API key.
+
+The implementation has focused authorization tests for MediBot, including pending applicants, rejected/suspended applicants, approved applicants, approved/unlinked Doctors, request-body role spoofing, and token-claim spoofing, plus focused tests for the Gemini model configuration and the provider error classification. This describes those tested cases; it is not a claim that every possible provider and configuration combination has comprehensive test coverage.
 
 ## 12. Admin endpoints and doctor verification
 
@@ -691,6 +776,7 @@ The key is scoped to the Admin, not to one medicine. Reusing it with the identic
 | `PUT` | `/orders/:id` | Bearer | Admin | Fulfillment request described in [Read orders](#43-read-orders). | `200` with the updated fulfillment/payment summary. |
 | `POST` | `/orders/:id/mark-cod-paid` | Bearer | Admin | Empty body. | `200` with the COD payment result. |
 | `POST` | `/orders/:id/cleanup-recover` | Bearer | Admin | Empty body. | `200 { "orderId": "…", "deletedLineCount": <number>, "cleanupState": "completed" }`. A non-claimable/incomplete cleanup is `409`. |
+| `POST` | `/admin/order-invoices/:orderId/retry` | Bearer | Admin | Path: order ObjectId; empty body. | `200` with the regenerated medicine order invoice (see [Medicine order invoices](#44-medicine-order-invoices)). It never reprocesses a payment and never changes the order's payment or fulfillment state. |
 | `GET` | `/appointments` | Bearer | Admin | Query: `page`, `limit`. Defaults: page `1`, limit `10`. | `200 { "appointments": [...], "total": <number>, "pages": <number> }`. |
 | `PUT` | `/users/admin` | Bearer | Admin | JSON: `email`. | `200 { "modifiedCount": 1 }`. |
 
@@ -698,10 +784,12 @@ The key is scoped to the Admin, not to one medicine. Reusing it with the identic
 
 | Method | Endpoint | Authentication | Required Role | Success response |
 |---|---|---|---|---|
-| `GET` | `/stats/revenue` | Bearer | Admin | `200 { "revenue": <number> }`, summed from orders whose **legacy** `status` is `Paid`. |
+| `GET` | `/stats/revenue` | Bearer | Admin | `200 { "revenue": <number>, "medicineRevenue": { "paidRevenue": <number>, "pendingCODCollection": <number> }, "appointmentRevenue": { "paidRevenue": <number> }, "totalRevenue": <number> }`. Amounts are USD dollars rounded to two decimal places. |
 | `GET` | `/stats/total-sales` | Bearer | Admin | `200 { "totalSales": <number> }`, summed quantities from legacy-`Paid` orders. |
 | `GET` | `/stats/top-products` | Bearer | Admin | `200 [...]` with up to five `{ "medicineName", "totalQuantity", "price" }` items from legacy-`Paid` orders. |
 | `GET` | `/stats/total-users` | Bearer | Admin | `200 { "totalUsers": <number> }`. |
+
+`medicineRevenue.paidRevenue` includes canonical medicine orders whose `paymentStatus` is `paid`, including Stripe payments and COD collections confirmed through `POST /orders/:id/mark-cod-paid`. `medicineRevenue.pendingCODCollection` includes non-cancelled COD orders whose `paymentStatus` is `pending`; this amount is not collected revenue. `appointmentRevenue.paidRevenue` includes only appointments whose `paymentStatus` is `paid`. Refunded and refund-pending records are excluded. `totalRevenue` is collected medicine revenue plus collected appointment revenue and never includes pending COD collection. The legacy `revenue` field remains as an alias of `totalRevenue` for existing dashboard consumers.
 
 ## 13. Articles, reviews, and other public features
 

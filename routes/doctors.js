@@ -3,7 +3,7 @@ const express = require('express');
 const { Doctor, User, findUserByEmail, normalizeEmail } = require('../models');
 const { requireAuth, requireAdmin, requireDoctor } = require('../middleware/auth');
 const { writeLimiter } = require('../middleware/rateLimiter');
-const { handleCredentialUpload } = require('../middleware/upload');
+const { handleCredentialUpload, handleProfileImageUpload } = require('../middleware/upload');
 const {
     handleValidation,
     rejectUnknownFields,
@@ -16,6 +16,10 @@ const {
     appointmentIdParamValidation,
     doctorAvailabilityValidation,
 } = require('../middleware/validators');
+const {
+    PERMITTED_PROFILE_FIELDS,
+    updateDoctorProfileValidation,
+} = require('../middleware/doctorProfileValidation');
 
 const {
     submitApplication,
@@ -36,6 +40,12 @@ const {
     getDoctorAppointments,
     getDoctorAppointment,
 } = require('../controllers/doctorDashboard');
+
+const {
+    updateDoctorProfile,
+    uploadDoctorProfileImage,
+    deleteDoctorProfileImage,
+} = require('../controllers/doctorProfileUpdate');
 
 const router = express.Router();
 
@@ -303,6 +313,76 @@ router.post(
  * another doctor's profile.
  */
 router.get('/doctor/profile', requireDoctor, getDoctorProfile);
+
+/**
+ * PUT /doctor/profile
+ *
+ * The authenticated doctor updates their OWN professional profile.
+ *
+ * The `requireDoctor` gate enforces that the caller is an APPROVED doctor
+ * with a linked profile. There is NO doctor id in the path, the query string
+ * or the body - the profile is resolved from the verified token alone, so one
+ * doctor can never update another doctor's profile.
+ *
+ * Only the fields the client ACTUALLY sends are updated. Every other field
+ * keeps its current value, so an update never clears anything by accident.
+ *
+ * The permitted fields are: `name`, `qualifications`, `specializations`,
+ * `contact`, `hospital`, `location`, `department`, `experience` and
+ * `consultation_fee`. Everything else - the verification status, the
+ * credential documents, the account linkage, the role, the Firebase identity
+ * and the availability schedule - is REJECTED with a 400 by
+ * `rejectUnknownFields`, never silently ignored.
+ *
+ * The consultation fee is stored in USD major units (`45` means $45.00) and
+ * is validated between $1 and $1,000 with at most two decimal places.
+ */
+router.put(
+    '/doctor/profile',
+    requireDoctor,
+    writeLimiter,
+    rejectUnknownFields(PERMITTED_PROFILE_FIELDS),
+    updateDoctorProfileValidation,
+    handleValidation,
+    updateDoctorProfile
+);
+
+/**
+ * POST /doctor/profile/image
+ *
+ * The authenticated doctor uploads or replaces their OWN profile photograph.
+ *
+ * The request is a multipart form with a single file field named `file`.
+ * JPEG, PNG and WebP are accepted, up to 10 MB. The declared MIME type AND
+ * the actual file bytes are both checked on the backend.
+ *
+ * The image is stored in the DEDICATED PUBLIC profile-image bucket (never in
+ * the private medical-document bucket) and the response carries the absolute
+ * public URL, so a visitor can render it without any authentication.
+ */
+router.post(
+    '/doctor/profile/image',
+    requireDoctor,
+    writeLimiter,
+    handleProfileImageUpload,
+    uploadDoctorProfileImage
+);
+
+/**
+ * DELETE /doctor/profile/image
+ *
+ * The authenticated doctor removes their OWN profile photograph.
+ *
+ * The `image` field is cleared on the doctor document first and the stored
+ * object is removed afterwards, so the profile never points at a file that
+ * has already been deleted.
+ */
+router.delete(
+    '/doctor/profile/image',
+    requireDoctor,
+    writeLimiter,
+    deleteDoctorProfileImage
+);
 
 /**
  * GET /doctor/availability

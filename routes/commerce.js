@@ -2,7 +2,7 @@ const express = require('express');
 const mongoose = require('mongoose');
 const crypto = require('crypto');
 
-const { Order, Cart, User } = require('../models');
+const { Order, Cart, User, Appointment } = require('../models');
 const { requireAuth, requirePatient, requireAdmin, requireOwnerOrAdmin } = require('../middleware/auth');
 const { orderLimiter, paymentLimiter, writeLimiter } = require('../middleware/rateLimiter');
 const {
@@ -20,6 +20,7 @@ const {
     orderFulfillmentValidation,
     codPaymentValidation,
     cleanupRecoveryValidation,
+    orderInvoiceParamValidation,
 } = require('../middleware/validators');
 const {
     placeCodOrder,
@@ -35,6 +36,11 @@ const { StripeConfigurationError } = require('../services/stripeClient');
 const { formatCents } = require('../services/money');
 const { TransactionUnavailableError } = require('../services/transaction');
 const { recoverOrderCleanup, cleanupOrderCart } = require('../services/cartCleanup');
+const {
+    getOrderInvoice,
+    downloadOrderInvoice,
+    retryOrderInvoice,
+} = require('../controllers/orders');
 
 const router = express.Router();
 
@@ -253,6 +259,63 @@ router.post('/orders', requireAuth, requirePatient, orderLimiter, orderPlaceVali
         return res.status(500).json({ error: 'Error placing order' });
     }
 });
+
+/**
+ * GET /orders/invoice/:orderId
+ *
+ * The invoice metadata of one medicine order.
+ *
+ * The caller must be the OWNER of the order or an administrator. The stored
+ * `customerId` is the authority and the stored `email` is the fallback for a
+ * legacy order, so another customer is refused with a 403.
+ *
+ * The response NEVER contains a storage key, a bucket name, a storage
+ * provider or a storage URL. The `downloadUrl` is an application endpoint.
+ *
+ * These routes are registered BEFORE the generic `/orders/:id` and
+ * `/orders/:email` routes, so an invoice path can never be read as an order id
+ * or as an email address.
+ */
+router.get(
+    '/orders/invoice/:orderId',
+    requireOwnerOrAdmin,
+    orderInvoiceParamValidation,
+    handleValidation,
+    getOrderInvoice
+);
+
+/**
+ * GET /orders/invoice/:orderId/download
+ *
+ * Streams the published invoice PDF from the private Supabase bucket.
+ *
+ * Only a COMPLETED invoice is downloadable. The bytes are streamed through the
+ * backend, so no public URL and no signed URL is ever produced.
+ */
+router.get(
+    '/orders/invoice/:orderId/download',
+    requireOwnerOrAdmin,
+    orderInvoiceParamValidation,
+    handleValidation,
+    downloadOrderInvoice
+);
+
+/**
+ * POST /admin/order-invoices/:orderId/retry
+ *
+ * The administrator recovery of a missing or failed medicine order invoice.
+ *
+ * It NEVER reprocesses the Stripe payment and it NEVER changes the order's
+ * payment or fulfillment state. It only regenerates the PDF of an order that
+ * is already in an invoice-producing state.
+ */
+router.post(
+    '/admin/order-invoices/:orderId/retry',
+    requireAdmin,
+    orderInvoiceParamValidation,
+    handleValidation,
+    retryOrderInvoice
+);
 
 /** GET /orders - every order. Admin only. */
 router.get('/orders', requireAdmin, paginationValidation, handleValidation, async (req, res) => {
@@ -602,15 +665,96 @@ router.post('/vouchers/apply', requireAuth, requirePatient, writeLimiter, vouche
 // Admin analytics
 // ---------------------------------------------------------------------------
 
-/** GET /stats/revenue - admin only. */
+/**
+ * GET /stats/revenue - admin only.
+ *
+ * Revenue is reported separately for medicine and appointment payments. Only a
+ * confirmed canonical payment is collected revenue: legacy `status: 'Paid'`
+ * is not proof of payment, and pending/failed/refunded records are excluded.
+ *
+ * Refunds are full refunds in the current payment lifecycle. A successful
+ * refund changes the business record to `refunded`, so it leaves collected
+ * revenue; a refund still in progress is `refund_pending` and is excluded as
+ * well. Pending COD orders are reported separately and are never collected
+ * revenue.
+ */
 router.get('/stats/revenue', requireAdmin, async (req, res) => {
     try {
-        const result = await Order.aggregate([
-            { $match: { status: 'Paid' } },
-            { $group: { _id: null, revenue: { $sum: '$total_price' } } },
+        const [medicineRevenueResult, appointmentRevenueResult] = await Promise.all([
+            // One aggregation takes ONE snapshot of every order. The mutually
+            // exclusive conditional sums make it impossible for one order to
+            // appear in both buckets while a COD collection is transitioning.
+            Order.aggregate([
+                {
+                    $group: {
+                        _id: null,
+                        paidRevenueCents: {
+                            $sum: {
+                                $cond: [
+                                    { $eq: ['$paymentStatus', 'paid'] },
+                                    { $ifNull: ['$totalAmountCents', 0] },
+                                    0,
+                                ],
+                            },
+                        },
+                        pendingCodCollectionCents: {
+                            $sum: {
+                                $cond: [
+                                    {
+                                        $and: [
+                                            { $eq: ['$paymentMethod', 'cod'] },
+                                            { $eq: ['$paymentStatus', 'pending'] },
+                                            // Cancelling an unpaid COD order releases
+                                            // its stock but preserves its pending
+                                            // payment state. It is no longer
+                                            // collectible, so it is not pending COD
+                                            // collection.
+                                            { $ne: ['$fulfillmentStatus', 'cancelled'] },
+                                        ],
+                                    },
+                                    { $ifNull: ['$totalAmountCents', 0] },
+                                    0,
+                                ],
+                            },
+                        },
+                    },
+                },
+            ]),
+            Appointment.aggregate([
+                { $match: { paymentStatus: 'paid' } },
+                { $group: { _id: null, totalCents: { $sum: '$totalAmountCents' } } },
+            ]),
         ]);
-        const revenue = result.length > 0 ? result[0].revenue : 0;
-        return res.json({ revenue });
+
+        const medicinePaidRevenueCents = medicineRevenueResult.length > 0
+            ? medicineRevenueResult[0].paidRevenueCents
+            : 0;
+        const pendingCodCollectionCents = medicineRevenueResult.length > 0
+            ? medicineRevenueResult[0].pendingCodCollectionCents
+            : 0;
+        const appointmentPaidRevenueCents = appointmentRevenueResult.length > 0
+            ? appointmentRevenueResult[0].totalCents
+            : 0;
+        const totalRevenueCents = medicinePaidRevenueCents + appointmentPaidRevenueCents;
+
+        const medicinePaidRevenue = Number(formatCents(medicinePaidRevenueCents));
+        const pendingCodCollection = Number(formatCents(pendingCodCollectionCents));
+        const appointmentPaidRevenue = Number(formatCents(appointmentPaidRevenueCents));
+        const totalRevenue = Number(formatCents(totalRevenueCents));
+
+        return res.json({
+            // LEGACY: the dashboard still reads `revenue`. Keep it as the
+            // collected total while Phase 2 introduces the separate metrics.
+            revenue: totalRevenue,
+            medicineRevenue: {
+                paidRevenue: medicinePaidRevenue,
+                pendingCODCollection: pendingCodCollection,
+            },
+            appointmentRevenue: {
+                paidRevenue: appointmentPaidRevenue,
+            },
+            totalRevenue,
+        });
     } catch (err) {
         console.error('Error fetching revenue:', err);
         return res.status(500).json({ error: 'Error fetching revenue' });
@@ -683,7 +827,27 @@ router.get('/orders/:email', requireOwnerOrAdmin, async (req, res) => {
         if (!req.isAdmin && email !== req.user.email) {
             return res.status(403).json({ error: 'Unauthorized to access orders for this email' });
         }
-        const orders = await Order.find({ email });
+
+        // The PATIENT list is the ACTIVE list: a CANONICAL order that was
+        // cancelled is hidden from it. The ADMIN list stays unfiltered, so a
+        // cancelled order remains available to an administrator.
+        //
+        // A LEGACY order - one without the canonical `paymentMethod` - is
+        // NEVER hidden by this filter, whatever its fulfillment state is, so
+        // no historical record is lost and no legacy behaviour changes. In
+        // MongoDB `{ paymentMethod: null }` matches BOTH an explicit null and
+        // an absent field.
+        const filter = req.isAdmin
+            ? { email }
+            : {
+                email,
+                $or: [
+                    { fulfillmentStatus: { $ne: 'cancelled' } },
+                    { paymentMethod: null },
+                ],
+            };
+
+        const orders = await Order.find(filter);
         return res.json(orders);
     } catch (err) {
         console.error('Error fetching orders:', err);

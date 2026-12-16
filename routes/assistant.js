@@ -4,6 +4,11 @@ const { GoogleGenerativeAI } = require('@google/generative-ai');
 const { requireAuth, requireMediBotAccess } = require('../middleware/auth');
 const { writeLimiter } = require('../middleware/rateLimiter');
 const { handleValidation, chatValidation } = require('../middleware/validators');
+const {
+    GEMINI_ERROR,
+    GeminiProviderError,
+    generateMediBotReply,
+} = require('../services/geminiProvider');
 
 const router = express.Router();
 
@@ -28,8 +33,16 @@ const genAI = process.env.API_KEY ? new GoogleGenerativeAI(process.env.API_KEY) 
  *     suspended or rejected doctor - and a doctor account without a linked
  *     doctor profile - is answered with 403.
  *
+ * PROVIDER
+ * --------
+ * The Gemini client, the model names and the provider error classification
+ * live in `services/geminiProvider.js`. The route only sends the prompt and
+ * returns the reply, so the request/response contract stays exactly the same:
+ * `200 { "reply": "<assistant response>" }`.
+ *
  * The existing rate limiting, input validation, AI provider fallback and
- * error handling are unchanged.
+ * healthcare behaviour are unchanged. Only the provider error CLASSIFICATION
+ * was corrected - see `services/geminiProvider.js`.
  */
 router.post('/chat', requireAuth, requireMediBotAccess, writeLimiter, chatValidation, handleValidation, async (req, res) => {
     const { message } = req.body;
@@ -71,42 +84,25 @@ Be knowledgeable — trustworthy, reliable, and commonly known healthcare inform
 User query: ${message}
 `;
 
-        let model;
-        try {
-            model = genAI.getGenerativeModel({ model: 'gemini-1.5-flash' });
-            const result = await model.generateContent(systemPrompt);
-            const response = result.response.text();
-            return res.json({ reply: response });
-        } catch (modelErr) {
-            console.warn('Primary model (gemini-1.5-flash) failed:', modelErr.message);
-            try {
-                model = genAI.getGenerativeModel({ model: 'gemini-pro' });
-                const result = await model.generateContent(systemPrompt);
-                const response = result.response.text();
-                return res.json({ reply: response });
-            } catch (fallbackErr) {
-                throw fallbackErr;
-            }
-        }
+        const reply = await generateMediBotReply(genAI, systemPrompt);
+        return res.json({ reply });
     } catch (err) {
+        // The provider failure is classified by the provider service. Only the
+        // SAFE, user facing message is sent to the chatbot; the detailed
+        // diagnostics stay on the server and are redacted before they are
+        // logged.
+        if (err instanceof GeminiProviderError) {
+            console.error('Error in chatbot:', err.logDetails);
+            return res.status(err.httpStatus).json({ error: err.userMessage });
+        }
+
+        // A failure that is NOT a provider error (a bug in this module) must
+        // never leak its internals to the chatbot user either.
         console.error('Error in chatbot:', {
+            code: GEMINI_ERROR.UNKNOWN,
             message: err.message,
             stack: err.stack,
-            status: err.response?.status,
-            data: err.response?.data,
         });
-        if (err.response && err.response.status === 401) {
-            return res.status(401).json({ error: 'Invalid API key. Please contact support.' });
-        }
-        if (err.response && err.response.status === 400 && err.message.includes('API_KEY_INVALID')) {
-            return res.status(400).json({ error: 'Invalid API key. Please check the API key configuration.' });
-        }
-        if (err.response && err.response.status === 429) {
-            return res.status(429).json({ error: 'Rate limit exceeded. Please try again later.' });
-        }
-        if (err.message.includes('model')) {
-            return res.status(400).json({ error: 'Invalid or unavailable model specified. Please try again later.' });
-        }
         return res.status(500).json({ error: 'Error generating response. Please try again.' });
     }
 });

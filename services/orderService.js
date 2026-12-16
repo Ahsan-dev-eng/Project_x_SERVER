@@ -26,6 +26,7 @@ const {
 } = require('./inventory');
 const { cleanupOrderCart } = require('./cartCleanup');
 const { toCents, multiplyCents, sumCents, MoneyError, CURRENCY } = require('./money');
+const { attemptOrderInvoice } = require('./medicineOrderInvoiceService');
 
 /** The maximum quantity of one medicine a single order may contain. */
 const MAX_ITEM_QUANTITY = 1000;
@@ -233,6 +234,10 @@ const placeCodOrder = async (input) => {
 
     if (existing) {
         if (existing.payloadFingerprint === payloadFingerprint) {
+            // The invoice of the ORIGINAL attempt is ensured as well. A retry
+            // therefore also recovers a missing or a failed invoice, and it
+            // never creates a second one.
+            await attemptOrderInvoice(existing._id);
             return { order: existing, created: false };
         }
         throw new OrderRequestError(
@@ -355,6 +360,17 @@ const placeCodOrder = async (input) => {
         console.error('Cart cleanup failed for order', created._id, '-', err.message);
     }
 
+    // 8. The invoice of the order. It is generated AFTER the order and the
+    //    stock reservation are committed, and it NEVER depends on Stripe. The
+    //    invoice carries the PENDING payment state of a cash on delivery
+    //    order, and it is re-rendered with the PAID state when an
+    //    administrator records the cash collection.
+    //
+    //    An invoice failure NEVER undoes the order: the failure is recorded by
+    //    the invoice service and is recovered through the administrator retry
+    //    endpoint.
+    await attemptOrderInvoice(created._id);
+
     return { order: created, created: true };
 };
 
@@ -428,6 +444,11 @@ const markCodOrderPaid = async (orderId, actor) => {
         );
     }
 
+    // The invoice is RE-RENDERED so it documents the PAID state instead of the
+    // PENDING state it carried before the collection. The order is already
+    // committed, so an invoice failure NEVER undoes the recorded payment.
+    await attemptOrderInvoice(updated._id);
+
     return updated.toObject();
 };
 
@@ -435,7 +456,7 @@ const markCodOrderPaid = async (orderId, actor) => {
  * The fulfillment states an administrator may set.
  */
 const FULFILLMENT_TRANSITIONS = {
-    pending: ['confirmed', 'cancelled'],
+    pending: ['confirmed', 'shipped', 'cancelled'],
     confirmed: ['shipped', 'cancelled'],
     shipped: ['delivered'],
     delivered: [],

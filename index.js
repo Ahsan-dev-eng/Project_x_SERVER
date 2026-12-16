@@ -9,7 +9,7 @@ dotenv.config({ path: '.env.local' });
 dotenv.config();
 
 const { getJwtSecret, initializeFirebaseAdmin } = require('./middleware/firebase');
-const { validateSupabaseStorageConfig } = require('./services/supabaseClient');
+const { validateSupabaseStorageConfig, validatePublicProfileBucketConfig } = require('./services/supabaseClient');
 
 const authRoutes = require('./routes/auth');
 const catalogRoutes = require('./routes/catalog');
@@ -112,7 +112,7 @@ try {
 }
 
 if (!process.env.API_KEY) {
-    console.error('❌ GEMINI_API_KEY is not defined in .env.local - the /chat assistant will be unavailable.');
+    console.error('❌ API_KEY is not defined in .env.local - the /chat assistant will be unavailable.');
     process.exit(1);
 }
 
@@ -120,6 +120,12 @@ if (!process.env.API_KEY) {
 // reported loudly at startup but does not stop the server - the document
 // endpoints fail closed with a 503 and a clear message.
 validateSupabaseStorageConfig();
+
+// The PUBLIC bucket that holds the doctor profile photographs. It is a
+// DIFFERENT bucket from the private one above. A missing configuration is
+// reported loudly at startup but does not stop the server - the profile image
+// endpoint fails closed with a 503 and a clear message.
+validatePublicProfileBucketConfig();
 
 // ---------------------------------------------------------------------------
 // Routes

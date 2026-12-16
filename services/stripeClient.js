@@ -39,19 +39,66 @@ class StripeConfigurationError extends Error {
 const REQUIRED_ENV_VARS = [
     'STRIPE_SECRET_KEY',
     'STRIPE_WEBHOOK_SECRET',
-    'STRIPE_SUCCESS_URL',
-    'STRIPE_CANCEL_URL',
+    'STRIPE_ORDER_SUCCESS_URL',
+    'STRIPE_ORDER_CANCEL_URL',
+    'STRIPE_APPOINTMENT_SUCCESS_URL',
+    'STRIPE_APPOINTMENT_CANCEL_URL',
 ];
+
+/**
+ * The Checkout redirect URLs of ONE business type.
+ *
+ * Every business type owns its OWN pair of environment variables, so a medicine
+ * order can never be sent back to the appointment return route (and the other
+ * way round).
+ */
+const STRIPE_BUSINESS_TYPE_URLS = {
+    order: {
+        successUrlVar: 'STRIPE_ORDER_SUCCESS_URL',
+        cancelUrlVar: 'STRIPE_ORDER_CANCEL_URL',
+    },
+    appointment: {
+        successUrlVar: 'STRIPE_APPOINTMENT_SUCCESS_URL',
+        cancelUrlVar: 'STRIPE_APPOINTMENT_CANCEL_URL',
+    },
+};
+
+/**
+ * The LEGACY shared redirect variables.
+ *
+ * They are only used by a caller that does not declare a business type at
+ * all. A caller that DOES declare one never reaches this pair.
+ */
+const LEGACY_URL_VARS = {
+    successUrlVar: 'STRIPE_SUCCESS_URL',
+    cancelUrlVar: 'STRIPE_CANCEL_URL',
+};
 
 /**
  * Reads and validates the Stripe configuration.
  *
- * @param {{requireSecretKey?: boolean, requireUrls?: boolean}} [options]
+ * BUSINESS TYPE
+ * -------------
+ * `options.businessType` selects the Checkout redirect URLs:
+ *
+ *   'order'       -> STRIPE_ORDER_SUCCESS_URL / STRIPE_ORDER_CANCEL_URL
+ *   'appointment' -> STRIPE_APPOINTMENT_SUCCESS_URL / STRIPE_APPOINTMENT_CANCEL_URL
+ *
+ * An EXPLICIT business type NEVER falls back to the legacy shared variables:
+ * a missing business specific configuration is a configuration ERROR, never a
+ * silent redirect of one business type to the other one's return route.
+ *
+ * When NO business type is supplied, the legacy shared variables are used, so
+ * the existing callers that genuinely need them keep working.
+ *
+ * @param {{requireSecretKey?: boolean, requireUrls?: boolean,
+ *          businessType?: 'order'|'appointment'}} [options]
  * @returns {{secretKey?: string, webhookSecret?: string, successUrl?: string, cancelUrl?: string}}
  */
 const readStripeConfig = (options = {}) => {
     const requireSecretKey = options.requireSecretKey !== false;
     const requireUrls = options.requireUrls !== false;
+    const businessType = options.businessType || null;
 
     const config = {};
 
@@ -77,13 +124,45 @@ const readStripeConfig = (options = {}) => {
     config.webhookSecret = webhookSecret.trim();
 
     if (requireUrls) {
-        const successUrl = process.env.STRIPE_SUCCESS_URL;
-        const cancelUrl = process.env.STRIPE_CANCEL_URL;
+        // The URL variables are selected by the business type. An EXPLICIT
+        // business type NEVER falls back to the legacy shared pair, so a
+        // missing business specific configuration is a configuration ERROR
+        // instead of a silent redirect to the wrong business route.
+        let urlVars = LEGACY_URL_VARS;
+        if (businessType) {
+            urlVars = STRIPE_BUSINESS_TYPE_URLS[businessType];
+            if (!urlVars) {
+                throw new StripeConfigurationError(
+                    `Unknown Stripe business type "${businessType}". `
+                    + `Use one of: ${Object.keys(STRIPE_BUSINESS_TYPE_URLS).join(', ')}.`
+                );
+            }
+        }
+
+        const successUrl = process.env[urlVars.successUrlVar];
+        const cancelUrl = process.env[urlVars.cancelUrlVar];
         if (!successUrl || !successUrl.trim() || !cancelUrl || !cancelUrl.trim()) {
-            throw new StripeConfigurationError('STRIPE_SUCCESS_URL and STRIPE_CANCEL_URL must be configured.');
+            throw new StripeConfigurationError(
+                `${urlVars.successUrlVar} and ${urlVars.cancelUrlVar} must be configured.`
+            );
         }
         const isHttpUrl = (value) => /^https?:\/\//i.test(value.trim());
         if (!isHttpUrl(successUrl) || !isHttpUrl(cancelUrl)) {
+            throw new StripeConfigurationError('The Stripe redirect URLs must be absolute http(s) URLs.');
+        }
+        // The redirect URLs are parsed with the URL API further down, so they
+        // have to be REAL urls and not only strings that start with a scheme.
+        // The message is the SAME one, so a malformed configuration is still
+        // reported as a clear configuration error.
+        const isParsableUrl = (value) => {
+            try {
+                const parsed = new URL(value.trim());
+                return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+            } catch (error) {
+                return false;
+            }
+        };
+        if (!isParsableUrl(successUrl) || !isParsableUrl(cancelUrl)) {
             throw new StripeConfigurationError('The Stripe redirect URLs must be absolute http(s) URLs.');
         }
         config.successUrl = successUrl.trim();
@@ -91,6 +170,35 @@ const readStripeConfig = (options = {}) => {
     }
 
     return config;
+};
+
+/**
+ * Appends ONE query parameter to a configured Stripe redirect URL.
+ *
+ * WHY THE URL API
+ * ---------------
+ * The parameter is added with `URL` and `URLSearchParams` instead of string
+ * concatenation, so the value is encoded by the platform, an already existing
+ * query string of the configured URL is preserved, and the base URL itself is
+ * never rewritten.
+ *
+ * WHAT THE PARAMETER IS
+ * ---------------------
+ * It is a CORRELATION HINT for the frontend return page: it tells the return
+ * page WHICH order or appointment the customer is coming back from. It is
+ * NEVER proof of a payment - the Stripe webhook stays the authoritative source
+ * of a successful payment, and the return page always reads the real status
+ * back from the backend.
+ *
+ * @param {string} baseUrl the configured redirect URL (an absolute http(s) URL)
+ * @param {string} name the query parameter name
+ * @param {string|import('mongoose').Types.ObjectId} value the query parameter value
+ * @returns {string} the redirect URL with the query parameter
+ */
+const withQueryParam = (baseUrl, name, value) => {
+    const url = new URL(baseUrl);
+    url.searchParams.set(name, String(value));
+    return url.toString();
 };
 
 let cachedClient = null;
@@ -159,8 +267,11 @@ const constructStripeEvent = (rawBody, signature) => {
 module.exports = {
     Stripe,
     REQUIRED_ENV_VARS,
+    STRIPE_BUSINESS_TYPE_URLS,
+    LEGACY_URL_VARS,
     StripeConfigurationError,
     readStripeConfig,
+    withQueryParam,
     getStripeClient,
     getStripeWebhookSecret,
     constructStripeEvent,

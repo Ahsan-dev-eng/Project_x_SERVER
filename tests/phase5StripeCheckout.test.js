@@ -78,6 +78,12 @@ describe('Phase 3 - Stripe checkout configuration', () => {
         process.env.STRIPE_WEBHOOK_SECRET = TEST_WEBHOOK_SECRET;
         process.env.STRIPE_SUCCESS_URL = TEST_SUCCESS_URL;
         process.env.STRIPE_CANCEL_URL = TEST_CANCEL_URL;
+        // The Checkout redirect URLs are PER BUSINESS TYPE. A medicine order
+        // uses the ORDER pair, so it can never be sent back to the appointment
+        // return route.
+        process.env.STRIPE_ORDER_SUCCESS_URL = TEST_SUCCESS_URL;
+        process.env.STRIPE_ORDER_CANCEL_URL = TEST_CANCEL_URL;
+
         // The client is cached, so the cached instance is dropped whenever the
         // configuration changes.
         require('../services/stripeClient').resetStripeClient();
@@ -120,6 +126,12 @@ describe('Phase 3 - Stripe Place Order', () => {
         process.env.STRIPE_WEBHOOK_SECRET = TEST_WEBHOOK_SECRET;
         process.env.STRIPE_SUCCESS_URL = TEST_SUCCESS_URL;
         process.env.STRIPE_CANCEL_URL = TEST_CANCEL_URL;
+        // The Checkout redirect URLs are PER BUSINESS TYPE. A medicine order
+        // uses the ORDER pair, so it can never be sent back to the appointment
+        // return route.
+        process.env.STRIPE_ORDER_SUCCESS_URL = TEST_SUCCESS_URL;
+        process.env.STRIPE_ORDER_CANCEL_URL = TEST_CANCEL_URL;
+
         require('../services/stripeClient').resetStripeClient();
     });
 
@@ -186,7 +198,7 @@ describe('Phase 3 - Stripe Place Order', () => {
         expect(params.line_items[0].price_data.unit_amount).toBe(1234);
         expect(Number.isInteger(params.line_items[0].price_data.unit_amount)).toBe(true);
         expect(params.line_items[0].quantity).toBe(3);
-        expect(params.success_url).toBe(TEST_SUCCESS_URL);
+        expect(params.success_url).toBe(`${TEST_SUCCESS_URL}?orderId=${response.body.orderId}`);
         expect(params.cancel_url).toBe(TEST_CANCEL_URL);
     });
 

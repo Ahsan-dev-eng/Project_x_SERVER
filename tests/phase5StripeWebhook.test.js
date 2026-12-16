@@ -188,6 +188,12 @@ describe('Phase 3 - Stripe webhook', () => {
         process.env.STRIPE_WEBHOOK_SECRET = TEST_WEBHOOK_SECRET;
         process.env.STRIPE_SUCCESS_URL = TEST_SUCCESS_URL;
         process.env.STRIPE_CANCEL_URL = TEST_CANCEL_URL;
+        // The Checkout redirect URLs are PER BUSINESS TYPE. A medicine order
+        // uses the ORDER pair, so it can never be sent back to the appointment
+        // return route.
+        process.env.STRIPE_ORDER_SUCCESS_URL = TEST_SUCCESS_URL;
+        process.env.STRIPE_ORDER_CANCEL_URL = TEST_CANCEL_URL;
+
         require('../services/stripeClient').resetStripeClient();
     });
 
@@ -550,6 +556,12 @@ describe('Phase 3 - Stripe late payment and refund', () => {
         process.env.STRIPE_WEBHOOK_SECRET = TEST_WEBHOOK_SECRET;
         process.env.STRIPE_SUCCESS_URL = TEST_SUCCESS_URL;
         process.env.STRIPE_CANCEL_URL = TEST_CANCEL_URL;
+        // The Checkout redirect URLs are PER BUSINESS TYPE. A medicine order
+        // uses the ORDER pair, so it can never be sent back to the appointment
+        // return route.
+        process.env.STRIPE_ORDER_SUCCESS_URL = TEST_SUCCESS_URL;
+        process.env.STRIPE_ORDER_CANCEL_URL = TEST_CANCEL_URL;
+
         require('../services/stripeClient').resetStripeClient();
     });
 

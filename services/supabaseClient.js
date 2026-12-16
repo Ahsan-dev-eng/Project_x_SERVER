@@ -178,6 +178,55 @@ const getStorageBucket = () => getSupabaseConfig().bucket;
 const getStorageBucketApi = () => getSupabaseClient().storage.from(getStorageBucket());
 
 /**
+ * The PUBLIC bucket that holds the doctor profile photographs.
+ *
+ * It is a DIFFERENT bucket from the private `health-records` bucket: the
+ * medical documents and the doctor credential files stay private and are only
+ * ever streamed through an authenticated backend endpoint, while a profile
+ * photograph has to be renderable by an unauthenticated visitor.
+ *
+ * The bucket name is configuration (`SUPABASE_PUBLIC_PROFILE_BUCKET`), not a
+ * credential. The bucket itself must be configured as PUBLIC in the Supabase
+ * dashboard so the generated public object URLs resolve for anonymous
+ * visitors.
+ *
+ * @returns {string} the bucket name
+ * @throws {SupabaseStorageConfigurationError} when the variable is not set.
+ */
+const getPublicProfileBucket = () => {
+    const bucket = (process.env.SUPABASE_PUBLIC_PROFILE_BUCKET || '').trim();
+    if (!bucket) {
+        throw new SupabaseStorageConfigurationError(
+            'Doctor profile image storage is not configured. '
+            + 'Missing environment variable: SUPABASE_PUBLIC_PROFILE_BUCKET.'
+        );
+    }
+    return bucket;
+};
+
+/**
+ * Returns a `StorageFileApi` bound to the PUBLIC profile-image bucket.
+ *
+ * The same server-side client (and therefore the same secret key) is used as
+ * for the private bucket - only the BUCKET differs. The secret key is never
+ * exposed to the browser; the browser only ever sees the public object URL.
+ *
+ * @returns {import('@supabase/supabase-js').StorageFileApi}
+ * @throws {SupabaseStorageConfigurationError} when the server is not configured.
+ */
+const getPublicProfileBucketApi = () => getSupabaseClient().storage.from(getPublicProfileBucket());
+
+/** True when the public profile-image bucket is configured. */
+const isPublicProfileBucketConfigured = () => {
+    try {
+        getPublicProfileBucket();
+        return true;
+    } catch {
+        return false;
+    }
+};
+
+/**
  * Validates the configuration at application startup.
  *
  * The document module is optional for the rest of the API, so a missing
@@ -225,6 +274,32 @@ const validateSupabaseStorageConfig = () => {
     return { ok: true, missing: [], problems: [] };
 };
 
+/**
+ * Validates the PUBLIC profile-image bucket configuration at startup.
+ *
+ * A missing configuration is reported loudly but does NOT stop the server -
+ * the profile-image endpoint fails closed with a 503 and a clear message,
+ * exactly like the medical document endpoints do.
+ *
+ * @returns {{ ok: boolean, missing: string[] }}
+ */
+const validatePublicProfileBucketConfig = () => {
+    const missing = [];
+    if (!(process.env.SUPABASE_PUBLIC_PROFILE_BUCKET || '').trim()) {
+        missing.push('SUPABASE_PUBLIC_PROFILE_BUCKET');
+    }
+
+    if (missing.length) {
+        console.error('❌ Doctor profile image storage is not configured.');
+        console.error(`   Missing environment variable(s): ${missing.join(', ')}.`);
+        console.error('   Profile photo upload will return 503 until then.');
+        return { ok: false, missing };
+    }
+
+    console.log('✅ Supabase public profile-image bucket configured');
+    return { ok: true, missing: [] };
+};
+
 /** Test helper: drops the cached client so the next call rebuilds it. */
 const resetSupabaseClient = () => {
     supabaseClient = null;
@@ -241,6 +316,10 @@ module.exports = {
     getSupabaseClient,
     getStorageBucket,
     getStorageBucketApi,
+    getPublicProfileBucket,
+    getPublicProfileBucketApi,
+    isPublicProfileBucketConfigured,
     validateSupabaseStorageConfig,
+    validatePublicProfileBucketConfig,
     resetSupabaseClient,
 };

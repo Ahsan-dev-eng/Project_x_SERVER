@@ -15,9 +15,10 @@
  */
 
 const mongoose = require('mongoose');
-const { Appointment, Doctor, publicDoctorFilter } = require('../models');
+const { Appointment, AppointmentInvoice, Doctor, publicDoctorFilter } = require('../models');
 const { runInTransaction } = require('../services/transaction');
 const { formatCents } = require('../services/money');
+const { generateInvoice, downloadInvoicePdf, InvoiceError } = require('../services/invoiceService');
 const {
     AvailabilityError,
     buildAvailability,
@@ -425,8 +426,227 @@ const completeAppointmentByOwner = async (req, res) => {
     }
 };
 
+/**
+ * Resolves the appointment an invoice request refers to and verifies that the
+ * authenticated caller owns it.
+ *
+ * OWNERSHIP
+ * ---------
+ * The owner is the PATIENT of the appointment. The stored `userId` is the
+ * authority and the stored `userEmail` is the fallback for a legacy booking
+ * that predates the field - exactly the contract the cancellation handler
+ * already uses.
+ *
+ * A doctor is not the patient, so a doctor is refused with a 403. An
+ * administrator is allowed, which is the same exception the existing
+ * appointment read route grants.
+ *
+ * @param {object} req
+ * @param {object} res
+ * @returns {Promise<object|null>} the appointment, or null when the response
+ *          was already sent
+ */
+const resolveOwnedAppointment = async (req, res) => {
+    const appointment = await Appointment.findById(req.params.appointmentId);
+    if (!appointment) {
+        res.status(404).json({ error: 'Appointment not found' });
+        return null;
+    }
+
+    const isPatient = appointment.userId
+        ? String(appointment.userId) === String(req.user._id)
+        : appointment.userEmail === req.user.email;
+
+    if (!isPatient && !req.isAdmin) {
+        res.status(403).json({ error: 'Unauthorized to access this invoice' });
+        return null;
+    }
+
+    return appointment;
+};
+
+/**
+ * The public view of an invoice.
+ *
+ * The field list is EXPLICIT, so the private storage key, the storage bucket,
+ * the storage provider and every URL are structurally unable to leak. The
+ * download link is an APPLICATION endpoint, never a storage URL.
+ *
+ * @param {object} invoice the invoice document
+ * @param {object} appointment the appointment document
+ * @returns {object}
+ */
+const invoicePayload = (invoice, appointment) => ({
+    invoiceId: invoice._id,
+    invoiceNumber: invoice.invoiceNumber,
+    appointmentId: appointment._id,
+    amountCents: invoice.amountCents,
+    total: Number.isInteger(invoice.amountCents) ? formatCents(invoice.amountCents) : null,
+    currency: invoice.currency,
+    paymentReference: invoice.paymentReference,
+    // The invoice always documents a VERIFIED payment.
+    paymentStatus: 'paid',
+    generationStatus: invoice.generationStatus,
+    generatedAt: invoice.generatedAt || null,
+    // The application endpoint that streams the PDF.
+    downloadUrl: `/appointments/invoice/${appointment._id}/download`,
+});
+
+/**
+ * GET /appointments/invoice/:appointmentId
+ *
+ * The invoice metadata of one appointment.
+ *
+ * The invoice is resolved THROUGH the appointment, so an appointment without a
+ * generated invoice simply has no invoice. The storage key and every storage
+ * detail stay on the server.
+ */
+const getAppointmentInvoice = async (req, res) => {
+    try {
+        const appointment = await resolveOwnedAppointment(req, res);
+        if (!appointment) return undefined;
+
+        const invoice = await AppointmentInvoice.findOne({ appointmentId: appointment._id });
+        if (!invoice) {
+            return res.status(404).json({
+                error: 'Invoice not found',
+                code: 'invoice/not-found',
+            });
+        }
+
+        return res.json(invoicePayload(invoice, appointment));
+    } catch (err) {
+        console.error('Error fetching appointment invoice:', err);
+        return res.status(500).json({ error: 'Error fetching the invoice' });
+    }
+};
+
+/**
+ * GET /appointments/invoice/:appointmentId/download
+ *
+ * Streams the published invoice PDF from the private Supabase bucket.
+ *
+ * Only a COMPLETED invoice is downloadable. The bytes are streamed through the
+ * backend, so no public URL and no signed URL is ever produced.
+ */
+const downloadAppointmentInvoice = async (req, res) => {
+    try {
+        const appointment = await resolveOwnedAppointment(req, res);
+        if (!appointment) return undefined;
+
+        const invoice = await AppointmentInvoice.findOne({ appointmentId: appointment._id });
+        if (!invoice) {
+            return res.status(404).json({
+                error: 'Invoice not found',
+                code: 'invoice/not-found',
+            });
+        }
+        if (invoice.generationStatus !== 'completed' || !invoice.storageKey) {
+            return res.status(409).json({
+                error: 'The invoice is not ready for download yet.',
+                code: 'invoice/not-ready',
+            });
+        }
+
+        let stream;
+        let size;
+        try {
+            const result = await downloadInvoicePdf(invoice.storageKey);
+            stream = result.stream;
+            size = result.size;
+        } catch (storageError) {
+            const status = Number.isInteger(storageError.status) ? storageError.status : 500;
+            if (status === 404) {
+                return res.status(404).json({
+                    error: 'The invoice file could not be found',
+                    code: 'invoice/file-not-found',
+                });
+            }
+            console.error('Error reading the invoice file:', storageError);
+            return res.status(status).json({ error: 'The invoice could not be read' });
+        }
+
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="invoice-${invoice.invoiceNumber}.pdf"`);
+        res.setHeader('Cache-Control', 'no-store, private');
+        if (size !== undefined) res.setHeader('Content-Length', String(size));
+
+        // The stream is piped INTO the response - never the other way around.
+        return stream.pipe(res);
+    } catch (err) {
+        console.error('Error downloading appointment invoice:', err);
+        return res.status(500).json({ error: 'Error downloading the invoice' });
+    }
+};
+
+/**
+ * POST /admin/invoices/:appointmentId/retry
+ *
+ * The administrator recovery of a missing or failed invoice.
+ *
+ * It NEVER reprocesses the Stripe payment and it NEVER touches the
+ * appointment's lifecycle or payment state. It only regenerates the PDF of an
+ * appointment that is ALREADY confirmed and paid.
+ */
+const retryAppointmentInvoice = async (req, res) => {
+    try {
+        const appointment = await Appointment.findById(req.params.appointmentId);
+        if (!appointment) {
+            return res.status(404).json({ error: 'Appointment not found' });
+        }
+
+        if (appointment.appointmentStatus !== 'Confirmed'
+            || appointment.paymentStatus !== 'paid') {
+            return res.status(409).json({
+                error: 'Only a confirmed and paid appointment can have an invoice.',
+                code: 'invoice/appointment-not-paid',
+            });
+        }
+
+        let outcome;
+        try {
+            const result = await generateInvoice(appointment._id);
+            outcome = result.outcome;
+        } catch (err) {
+            if (err instanceof InvoiceError) {
+                return res.status(err.status || 500).json({
+                    error: err.message,
+                    code: err.code,
+                });
+            }
+            throw err;
+        }
+
+        const invoice = await AppointmentInvoice.findOne({ appointmentId: appointment._id });
+
+        if (outcome === 'in-progress' || outcome === 'superseded') {
+            return res.status(202).json({
+                status: outcome,
+                appointmentId: appointment._id,
+                generationStatus: invoice ? invoice.generationStatus : 'generating',
+            });
+        }
+
+        return res.json({
+            status: outcome,
+            appointmentId: appointment._id,
+            invoiceId: invoice ? invoice._id : null,
+            invoiceNumber: invoice ? invoice.invoiceNumber : null,
+            generationStatus: invoice ? invoice.generationStatus : null,
+        });
+    } catch (err) {
+        console.error('Error retrying the appointment invoice:', err);
+        return res.status(500).json({ error: 'Error retrying the invoice' });
+    }
+};
+
 module.exports = {
     appointmentPayload,
+    invoicePayload,
+    resolveOwnedAppointment,
+    getAppointmentInvoice,
+    downloadAppointmentInvoice,
+    retryAppointmentInvoice,
     getDoctorAvailability,
     createAppointment,
     cancelAppointment,

@@ -264,21 +264,21 @@ describe('MediBot - authentication and role authorization', () => {
         expect(typeof response.body.reply).toBe('string');
 
         // The prompt and the healthcare behaviour are unchanged.
-        expect(googleAi.__state.models[0]).toBe('gemini-1.5-flash');
+        expect(googleAi.__state.models[0]).toBe('gemini-3.5-flash-lite');
         expect(googleAi.__state.prompts[0].prompt).toContain('Is paracetamol safe?');
         expect(googleAi.__state.prompts[0].prompt).toContain('This is not medical advice');
     });
 
     test('the existing primary -> fallback model behaviour is preserved', async () => {
         const { token } = await createPatient();
-        googleAi.__failModel('gemini-1.5-flash');
+        googleAi.__failModel('gemini-3.5-flash-lite');
 
         const response = await asUser(app, token)
             .post('/chat').send({ message: 'Is paracetamol safe?' });
 
         expect(response.status).toBe(200);
         expect(response.body.reply).toBe('Mocked MediBot reply');
-        expect(googleAi.__state.models).toEqual(['gemini-1.5-flash', 'gemini-pro']);
+        expect(googleAi.__state.models).toEqual(['gemini-3.5-flash-lite', 'gemini-4-hydrogen']);
     });
 });
 

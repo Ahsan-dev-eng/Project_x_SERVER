@@ -55,6 +55,11 @@ process.env.FIREBASE_SERVICE_ACCOUNT = '';
 process.env.SUPABASE_URL = 'https://supabase-storage-test.invalid';
 process.env.SUPABASE_SECRET_KEY = 'sb_secret_test_only_placeholder_not_a_real_key';
 process.env.SUPABASE_STORAGE_BUCKET = 'health-records-test';
+// The DEDICATED PUBLIC bucket that holds the doctor profile photographs. It
+// is a different bucket from the private one above, exactly as it is in
+// production, so a test can never write a photograph into the bucket that
+// holds real medical documents.
+process.env.SUPABASE_PUBLIC_PROFILE_BUCKET = 'doctor-profiles-test';
 process.env.SUPABASE_ANON_KEY = '';
 process.env.SUPABASE_SERVICE_ROLE_KEY = '';
 

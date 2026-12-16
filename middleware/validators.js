@@ -205,6 +205,17 @@ const orderIdParamValidation = [
     param('id').custom(isValidObjectId).withMessage('Invalid order ID'),
 ];
 
+/**
+ * The order id of an INVOICE route.
+ *
+ * The invoice is always addressed through its order, so the path carries the
+ * order id under its own name. It mirrors the appointment invoice validation
+ * exactly.
+ */
+const orderInvoiceParamValidation = [
+    param('orderId').custom(isValidObjectId).withMessage('Invalid order ID'),
+];
+
 const orderEmailParamValidation = [
     param('email').customSanitizer(sanitizeEmail).isEmail().withMessage('A valid email is required'),
 ];
@@ -243,6 +254,16 @@ const appointmentUpdateValidation = [
 
 const appointmentIdParamValidation = [
     param('id').custom(isValidObjectId).withMessage('Invalid appointment ID'),
+];
+
+/**
+ * The appointment id of an INVOICE route.
+ *
+ * The invoice is always addressed through its appointment, so the path carries
+ * the appointment id under its own name.
+ */
+const appointmentInvoiceParamValidation = [
+    param('appointmentId').custom(isValidObjectId).withMessage('Invalid appointment ID'),
 ];
 
 /**
@@ -773,6 +794,7 @@ module.exports = {
     orderCreateValidation,
     orderStatusValidation,
     orderIdParamValidation,
+    orderInvoiceParamValidation,
     // MediMart 2.0 - Phase 5 medicine orders
     orderPlaceValidation,
     orderFulfillmentValidation,
@@ -782,6 +804,7 @@ module.exports = {
     appointmentCreateValidation,
     appointmentUpdateValidation,
     appointmentIdParamValidation,
+    appointmentInvoiceParamValidation,
     doctorAvailabilityValidation,
     doctorIdParamValidation,
     doctorUpdateValidation,

@@ -12,6 +12,7 @@
  *       .download(path)                 -> { data, error }
  *       .remove(paths)                  -> { data, error }
  *       .exists(path)                   -> { data, error }
+ *       .getPublicUrl(path)             -> { data: { publicUrl } }
  *     .storage.listBuckets()            -> { data, error }
  *     .storage.getBucket(id)            -> { data, error }
  *
@@ -92,8 +93,11 @@ const ensureBucket = (name) => {
 
 /**
  * Builds the `storage.from(bucket)` surface for one bucket.
+ *
+ * @param {string} bucketName
+ * @param {string} projectUrl the project URL the client was created with
  */
-const bucketApi = (bucketName) => ({
+const bucketApi = (bucketName, projectUrl) => ({
     /**
      * @param {string} path object key
      * @param {Buffer|string} body
@@ -171,6 +175,20 @@ const bucketApi = (bucketName) => ({
 
         return { data: objects.has(path), error: null };
     },
+
+    /**
+     * Builds the public object URL of an object in a PUBLIC bucket.
+     *
+     * The real SDK returns the URL synchronously (it is a pure string
+     * builder) and it NEVER checks whether the bucket is actually public.
+     *
+     * @param {string} path
+     */
+    getPublicUrl: (path) => ({
+        data: {
+            publicUrl: `${projectUrl}/storage/v1/object/public/${bucketName}/${path}`,
+        },
+    }),
 });
 
 /**
@@ -185,7 +203,7 @@ const createClient = (url, key, options) => {
         __key: key,
         __options: options,
         storage: {
-            from: (bucketName) => bucketApi(bucketName),
+            from: (bucketName) => bucketApi(bucketName, url),
             listBuckets: async () => ({
                 data: [...buckets.values()].map((bucket) => ({
                     id: bucket.id,

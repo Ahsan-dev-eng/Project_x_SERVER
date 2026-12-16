@@ -928,6 +928,305 @@ const appointmentSchema = new mongoose.Schema({
 });
 
 /**
+ * The appointment INVOICE.
+ *
+ * An invoice is the RECEIPT of a verified appointment payment. It is created
+ * on the backend only, after the Stripe payment transaction has committed, and
+ * it never influences the payment state in any direction.
+ *
+ * ONE INVOICE PER APPOINTMENT
+ * ---------------------------
+ * The `appointmentId` carries a UNIQUE index, so an appointment can never have
+ * two invoice documents. The unique index - and not the application logic - is
+ * the guarantee, which is what makes two concurrent webhook deliveries safe.
+ *
+ * THE GENERATION STATE MACHINE
+ * ----------------------------
+ *   pending    - the invoice record exists, no generation attempt is active.
+ *   generating - an attempt is active. The attempt id, its start timestamp and
+ *                the attempt's OWN storage key are persisted BEFORE the upload,
+ *                so a crash can always be detected and recovered.
+ *   completed  - the PDF was generated and uploaded. The winning attempt id and
+ *                its storage key are RETAINED, because the download endpoint
+ *                needs the key.
+ *   failed     - the attempt failed. The active attempt id and the storage key
+ *                are cleared, so a failed attempt can never become the
+ *                downloadable invoice.
+ *
+ * Every generation attempt owns a UNIQUE storage key
+ * (`invoices/<appointmentId>/<generationAttemptId>.pdf`). A reclaimed attempt
+ * therefore uploads to its OWN key and can never overwrite the PDF of a newer
+ * attempt.
+ */
+const appointmentInvoiceSchema = new mongoose.Schema({
+    // The appointment this invoice belongs to. ONE invoice per appointment.
+    appointmentId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Appointment',
+        required: true,
+    },
+    // The invoice number. It is the FULL appointment ObjectId hex string, so it
+    // is unique by construction, and the unique index below enforces that no
+    // two invoices can ever share it.
+    invoiceNumber: {
+        type: String,
+        required: true,
+    },
+    // The patient. Both the account reference and the address are stored, so
+    // the invoice still identifies its patient when the account is renamed.
+    patientId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    patientEmail: { type: String, default: '', lowercase: true, trim: true },
+    patientName: { type: String, default: '', trim: true },
+    // The doctor who performs the consultation.
+    doctorId: { type: mongoose.Schema.Types.ObjectId, ref: 'Doctor', default: null },
+    doctorName: { type: String, default: '', trim: true },
+    doctorSpecialization: { type: String, default: '', trim: true },
+    // The amount that was actually charged, in INTEGER CENTS. It is a snapshot
+    // of the appointment's own `totalAmountCents` and is never accepted from a
+    // client.
+    amountCents: {
+        type: Number,
+        required: true,
+        min: 0,
+        validate: {
+            validator: (value) => value === undefined || isNonNegativeInteger(value),
+            message: 'amountCents must be a whole, non-negative number',
+        },
+    },
+    currency: { type: String, default: 'usd', trim: true, lowercase: true },
+    // The Stripe reference of the VERIFIED payment.
+    paymentReference: { type: String, default: '' },
+    // The appointment slot the invoice is for.
+    appointmentDate: { type: Date, default: null },
+    appointmentLocalDate: { type: String, default: '' },
+    appointmentLocalTime: { type: String, default: '' },
+    appointmentTimeZone: { type: String, default: '' },
+    // The generation state machine. See the schema comment above.
+    generationStatus: {
+        type: String,
+        enum: ['pending', 'generating', 'completed', 'failed'],
+        default: 'pending',
+    },
+    // The ACTIVE generation attempt. It is cleared when the attempt fails and
+    // RETAINED when the attempt wins, so the published PDF can always be traced
+    // back to the attempt that produced it.
+    generationAttemptId: { type: String, default: null },
+    generationStartedAt: { type: Date, default: null },
+    // The PRIVATE storage key of the published PDF. It is never returned to a
+    // client - the download endpoint streams the bytes instead.
+    storageKey: { type: String, default: null },
+    // When the PDF was successfully generated.
+    generatedAt: { type: Date, default: null },
+    // A SAFE error code from the last failed attempt. It never contains a
+    // Stripe response body, a storage message or a secret.
+    lastError: { type: String, default: '' },
+}, { timestamps: true });
+
+// ONE invoice per appointment. The unique index is the real guarantee, so a
+// concurrent creation cannot produce a second invoice document.
+appointmentInvoiceSchema.index(
+    { appointmentId: 1 },
+    { unique: true, name: 'appointment_invoice_appointment_unique' }
+);
+
+// ONE invoice number per invoice.
+appointmentInvoiceSchema.index(
+    { invoiceNumber: 1 },
+    { unique: true, name: 'appointment_invoice_number_unique' }
+);
+
+/**
+ * ONE ordered line of a medicine order invoice.
+ *
+ * The line is a SNAPSHOT of the order's own item: the medicine name, the
+ * quantity and the unit price in INTEGER CENTS. It is never accepted from a
+ * client and it is never re-read from the catalogue, so a later catalogue
+ * price change can never rewrite a published invoice.
+ */
+const medicineOrderInvoiceItemSchema = new mongoose.Schema({
+    medicineName: { type: String, required: true, trim: true },
+    quantity: {
+        type: Number,
+        required: true,
+        min: 1,
+        validate: {
+            validator: (value) => value === undefined || isPositiveInteger(value),
+            message: 'invoice item quantity must be a whole number greater than zero',
+        },
+    },
+    // The authoritative unit price in integer cents.
+    unitPriceCents: {
+        type: Number,
+        required: true,
+        min: 0,
+        validate: {
+            validator: (value) => value === undefined || isNonNegativeInteger(value),
+            message: 'invoice item unitPriceCents must be a whole, non-negative number',
+        },
+    },
+    // The line total in integer cents. It is always `unitPriceCents * quantity`.
+    lineTotalCents: {
+        type: Number,
+        required: true,
+        min: 0,
+        validate: {
+            validator: (value) => value === undefined || isNonNegativeInteger(value),
+            message: 'invoice item lineTotalCents must be a whole, non-negative number',
+        },
+    },
+}, { _id: false });
+
+/**
+ * The medicine ORDER INVOICE.
+ *
+ * An invoice is the RECEIPT of a medicine order. It is created on the backend
+ * only and it never influences the payment state in any direction: a PDF
+ * failure can neither mark an order paid nor undo a payment that already
+ * happened.
+ *
+ * IT IS A SEPARATE COLLECTION FROM THE APPOINTMENT INVOICE
+ * -------------------------------------------------------
+ * The two invoices document different business objects with different fields,
+ * so they have their own model, their own collection and their own service.
+ * The appointment invoice model, service, PDF output and routes are NOT
+ * touched by the medicine order invoice.
+ *
+ * ONE INVOICE PER ORDER
+ * ---------------------
+ * The `orderId` carries a UNIQUE index, so an order can never have two invoice
+ * documents. The unique index - and not the application logic - is the
+ * guarantee, which is what makes two concurrent webhook deliveries safe.
+ *
+ * THE GENERATION STATE MACHINE
+ * ----------------------------
+ *   pending    - the invoice record exists, no generation attempt is active.
+ *   generating - an attempt is active. The attempt id, its start timestamp and
+ *                the attempt's OWN storage key are persisted BEFORE the upload,
+ *                so a crash can always be detected and recovered.
+ *   completed  - the PDF was generated and uploaded. The winning attempt id and
+ *                its storage key are RETAINED, because the download endpoint
+ *                needs the key.
+ *   failed     - the attempt failed. The active attempt id and the storage key
+ *                are cleared, so a failed attempt can never become the
+ *                downloadable invoice.
+ *
+ * Every generation attempt owns a UNIQUE storage key
+ * (`order-invoices/<orderId>/<generationAttemptId>.pdf`). A reclaimed attempt
+ * therefore uploads to its OWN key and can never overwrite the PDF of a newer
+ * attempt.
+ *
+ * THE PAYMENT STATUS IS A SNAPSHOT - THE ORDER IS THE AUTHORITY
+ * -------------------------------------------------------------
+ * `paymentStatus` records the state of the order at the moment the PDF was
+ * rendered. The ORDER document is the authority for the current state, so the
+ * metadata endpoint always reports the order's own payment status. A COD
+ * invoice that was rendered while the payment was still pending is RE-RENDERED
+ * when the administrator records the cash collection, so a published PDF can
+ * never keep showing a payment state the order has already moved past.
+ */
+const medicineOrderInvoiceSchema = new mongoose.Schema({
+    // The order this invoice belongs to. ONE invoice per order.
+    orderId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Order',
+        required: true,
+    },
+    // The invoice number. It is the order id with a fixed `MO-` prefix, so it
+    // is unique by construction and it can never be confused with an
+    // appointment invoice number.
+    invoiceNumber: {
+        type: String,
+        required: true,
+    },
+    // The customer. The account reference and the contact details are stored,
+    // so the invoice still identifies its customer when the account is renamed
+    // or removed.
+    customerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    customerEmail: { type: String, default: '', lowercase: true, trim: true },
+    customerName: { type: String, default: '', trim: true },
+    customerPhone: { type: String, default: '', trim: true },
+    // The delivery address the order was placed with.
+    shippingAddress: { type: String, default: '', trim: true },
+    // The moment the order was placed.
+    orderDate: { type: Date, default: null },
+    // The ordered lines. See `medicineOrderInvoiceItemSchema`.
+    items: { type: [medicineOrderInvoiceItemSchema], default: [] },
+    // The sum of the line totals, in INTEGER CENTS.
+    subtotalCents: {
+        type: Number,
+        required: true,
+        min: 0,
+        validate: {
+            validator: (value) => value === undefined || isNonNegativeInteger(value),
+            message: 'subtotalCents must be a whole, non-negative number',
+        },
+    },
+    // The authoritative grand total in INTEGER CENTS. It is the order's own
+    // `totalAmountCents` and it is never accepted from a client.
+    totalCents: {
+        type: Number,
+        required: true,
+        min: 0,
+        validate: {
+            validator: (value) => value === undefined || isNonNegativeInteger(value),
+            message: 'totalCents must be a whole, non-negative number',
+        },
+    },
+    currency: { type: String, default: 'usd', trim: true, lowercase: true },
+    // How the order is paid. It mirrors the order's own `paymentMethod`.
+    paymentMethod: {
+        type: String,
+        enum: ['stripe', 'cod'],
+        default: '',
+    },
+    // The payment state at the moment the PDF was rendered. It mirrors the
+    // order's own `paymentStatus` vocabulary.
+    paymentStatus: {
+        type: String,
+        enum: ['pending', 'paid', 'failed', 'refunded', 'refund_pending'],
+        default: 'pending',
+    },
+    // The Stripe reference of the VERIFIED payment. It is empty for a cash on
+    // delivery order - nothing is ever invented for it.
+    paymentReference: { type: String, default: '' },
+    // When the payment was confirmed: the Stripe verification for an online
+    // order, the recorded cash collection for a COD order.
+    paymentConfirmedAt: { type: Date, default: null },
+    // The generation state machine. See the schema comment above.
+    generationStatus: {
+        type: String,
+        enum: ['pending', 'generating', 'completed', 'failed'],
+        default: 'pending',
+    },
+    // The ACTIVE generation attempt. It is cleared when the attempt fails and
+    // RETAINED when the attempt wins, so the published PDF can always be traced
+    // back to the attempt that produced it.
+    generationAttemptId: { type: String, default: null },
+    generationStartedAt: { type: Date, default: null },
+    // The PRIVATE storage key of the published PDF. It is never returned to a
+    // client - the download endpoint streams the bytes instead.
+    storageKey: { type: String, default: null },
+    // When the PDF was successfully generated.
+    generatedAt: { type: Date, default: null },
+    // A SAFE error code from the last failed attempt. It never contains a
+    // Stripe response body, a storage message or a secret.
+    lastError: { type: String, default: '' },
+}, { timestamps: true });
+
+// ONE invoice per order. The unique index is the real guarantee, so a
+// concurrent creation cannot produce a second invoice document.
+medicineOrderInvoiceSchema.index(
+    { orderId: 1 },
+    { unique: true, name: 'medicine_order_invoice_order_unique' }
+);
+
+// ONE invoice number per invoice.
+medicineOrderInvoiceSchema.index(
+    { invoiceNumber: 1 },
+    { unique: true, name: 'medicine_order_invoice_number_unique' }
+);
+
+/**
  * The appointment statuses the application ACTUALLY writes.
  *
  * This is the complete, verified status vocabulary of the appointment
@@ -1591,6 +1890,22 @@ const InventoryAuditLog = mongoose.model(
 );
 const CleanupAuditLog = mongoose.model('CleanupAuditLog', cleanupAuditLogSchema, 'cleanup_audit_logs');
 
+// --- MediMart 2.0 appointment invoices ---------------------------------------
+const AppointmentInvoice = mongoose.model(
+    'AppointmentInvoice',
+    appointmentInvoiceSchema,
+    'appointment_invoices'
+);
+
+// --- MediMart 2.0 medicine order invoices -------------------------------------
+// A SEPARATE collection from the appointment invoices: the two invoice types
+// document different business objects and never share a document.
+const MedicineOrderInvoice = mongoose.model(
+    'MedicineOrderInvoice',
+    medicineOrderInvoiceSchema,
+    'medicine_order_invoices'
+);
+
 /**
  * The query filter that keeps unapproved SELF-REGISTERED applications out of
  * the public doctor catalogue.
@@ -1668,6 +1983,8 @@ module.exports = {
     RefundAttempt,
     InventoryAuditLog,
     CleanupAuditLog,
+    AppointmentInvoice,
+    MedicineOrderInvoice,
     CONSENT_SCOPES,
     DOCTOR_APPLICATION_STATUSES,
     APPOINTMENT_STATUSES,

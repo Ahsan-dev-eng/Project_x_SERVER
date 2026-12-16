@@ -490,6 +490,12 @@ describe('B3 - the Patient appointment creation is User-only', () => {
         process.env.STRIPE_WEBHOOK_SECRET = TEST_WEBHOOK_SECRET;
         process.env.STRIPE_SUCCESS_URL = TEST_SUCCESS_URL;
         process.env.STRIPE_CANCEL_URL = TEST_CANCEL_URL;
+        // The Checkout redirect URLs are PER BUSINESS TYPE. An appointment uses
+        // the APPOINTMENT pair, so it can never be sent back to the medicine
+        // order return route.
+        process.env.STRIPE_APPOINTMENT_SUCCESS_URL = TEST_SUCCESS_URL;
+        process.env.STRIPE_APPOINTMENT_CANCEL_URL = TEST_CANCEL_URL;
+
         require('../services/stripeClient').resetStripeClient();
         // Every session gets its OWN id, because the appointment collection
         // carries a unique index on the Stripe Checkout Session id.
@@ -653,3 +659,101 @@ describe('B3 - the Patient appointment creation is User-only', () => {
         expect(response.status).toBe(200);
     });
 });
+
+describe('Phase 2A - a cancelled record leaves the patient list but stays with the admin', () => {
+    test('a cancelled canonical order is hidden from the patient list and kept for the admin', async () => {
+        const owner = await createPatient('phase2a-order-owner@example.com', 'Owner');
+        const admin = await createAdmin('phase2a-order-admin@example.com', 'Admin');
+        const medicine = await createMedicine();
+
+        await addToCart(owner.token, medicine, 1);
+        const created = await asUser(app, owner.token)
+            .post('/orders').send(orderBody(owner.user.email));
+        expect(created.status).toBe(201);
+        const orderId = created.body.orderId;
+
+        // The real cancellation path soft-cancels the order and keeps it.
+        const cancelled = await asUser(app, owner.token)
+            .delete(`/orders/${orderId}`).send({});
+        expect(cancelled.status).toBe(200);
+
+        const stored = await Order.findById(orderId).lean();
+        expect(stored).toBeTruthy();
+        expect(stored.fulfillmentStatus).toBe('cancelled');
+
+        // The PATIENT list is the active list: the cancelled order is gone.
+        const patientList = await asUser(app, owner.token).get(`/orders/${owner.user.email}`);
+        expect(patientList.status).toBe(200);
+        expect(patientList.body.map((order) => order._id)).not.toContain(orderId);
+
+        // The ADMIN list still contains the cancelled order.
+        const adminList = await asUser(app, admin.token).get(`/orders/${owner.user.email}`);
+        expect(adminList.status).toBe(200);
+        expect(adminList.body.map((order) => order._id)).toContain(orderId);
+    });
+
+    test('a legacy order without a payment method stays in the patient list', async () => {
+        const owner = await createPatient('phase2a-legacy-owner@example.com', 'Owner');
+
+        // A LEGACY order was written before `paymentMethod` existed, so the
+        // field is absent entirely.
+        const legacy = await Order.collection.insertOne({
+            email: owner.user.email,
+            name: 'Legacy',
+            phoneNumber: '0',
+            address: 'Street',
+            items: [{ productId: 'p1', medicineName: 'M', quantity: 1, price: 5 }],
+            total_price: 5,
+            status: 'Pending',
+            order_date: new Date(),
+        });
+
+        const patientList = await asUser(app, owner.token).get(`/orders/${owner.user.email}`);
+        expect(patientList.status).toBe(200);
+        expect(patientList.body.map((order) => order._id))
+            .toContain(legacy.insertedId.toString());
+    });
+
+    test('a cancelled appointment is hidden from the patient list and kept for the admin', async () => {
+        const owner = await createPatient('phase2a-appointment-owner@example.com', 'Owner');
+        const admin = await createAdmin('phase2a-appointment-admin@example.com', 'Admin');
+        const doctor = await createBookingDoctor();
+
+        // A CANCELLED appointment is the persisted state of the guarded
+        // cancellation transition, which is already covered elsewhere.
+        const cancelled = await Appointment.create({
+            userEmail: owner.user.email,
+            userId: owner.user._id,
+            doctorId: doctor.profile._id,
+            date: new Date('2026-03-02T00:00:00.000Z'),
+            time: '09:00',
+            status: 'Pending',
+            appointmentStatus: 'Cancelled',
+            paymentStatus: 'failed',
+        });
+
+        // A non-cancelled appointment of the same patient stays visible.
+        const active = await Appointment.create({
+            userEmail: owner.user.email,
+            userId: owner.user._id,
+            doctorId: doctor.profile._id,
+            date: new Date('2026-03-03T00:00:00.000Z'),
+            time: '10:00',
+            status: 'Pending',
+            appointmentStatus: 'Confirmed',
+            paymentStatus: 'paid',
+        });
+
+        const patientList = await asUser(app, owner.token).get(`/appointments/${owner.user.email}`);
+        expect(patientList.status).toBe(200);
+        const patientIds = patientList.body.map((appointment) => appointment._id);
+        expect(patientIds).not.toContain(cancelled._id.toString());
+        expect(patientIds).toContain(active._id.toString());
+
+        const adminList = await asUser(app, admin.token).get(`/appointments/${owner.user.email}`);
+        expect(adminList.status).toBe(200);
+        expect(adminList.body.map((appointment) => appointment._id))
+            .toContain(cancelled._id.toString());
+    });
+});
+
