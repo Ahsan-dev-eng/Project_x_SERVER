@@ -128,6 +128,23 @@ validateSupabaseStorageConfig();
 validatePublicProfileBucketConfig();
 
 // ---------------------------------------------------------------------------
+// Health endpoint - Render deployment preparation
+// ---------------------------------------------------------------------------
+// Always available and never authenticated. Reports only whether MongoDB is
+// ready, using Mongoose's live connection state. It deliberately never
+// exposes credentials, connection strings, stack traces or other internals.
+//
+// Mongoose connection states: 0 = disconnected, 1 = connected,
+// 2 = connecting, 3 = disconnecting. Only state 1 counts as "ready".
+app.get('/health', (req, res) => {
+    const connected = mongoose.connection.readyState === 1;
+    return res.status(connected ? 200 : 503).json({
+        status: connected ? 'ok' : 'unavailable',
+        timestamp: new Date().toISOString(),
+    });
+});
+
+// ---------------------------------------------------------------------------
 // Routes
 // ---------------------------------------------------------------------------
 app.use(authRoutes);
