@@ -473,12 +473,81 @@ const buildAvailability = async (doctor, options = {}) => {
     const duration = getSlotDurationMinutes(doctor);
     const range = buildDateRange(timeZone, options);
 
+    const dateKeys = range.dateKeys;
+
+    // === BATCH 1: Canonical occupied appointments ===
+    const occupiedPerDate = {};
+    dateKeys.forEach(key => occupiedPerDate[key] = new Set());
+
+    const canonicalDocs = await Appointment.find({
+        doctorId: doctor._id,
+        localDateKey: { $in: dateKeys },
+        appointmentStatus: { $in: ACTIVE_APPOINTMENT_STATUSES }
+    }).select('time localDateKey').lean();
+
+    canonicalDocs.forEach(row => {
+        if (row.time && row.localDateKey && occupiedPerDate[row.localDateKey]) {
+            occupiedPerDate[row.localDateKey].add(row.time);
+        }
+    });
+
+    // === BATCH 2: Legacy appointments (with date range bounds) ===
+    const lowerBound = buildLegacyDayFrame(dateKeys[0]).start;
+    const upperBound = buildLegacyDayFrame(dateKeys[dateKeys.length - 1]).end;
+
+    const legacyDocs = await Appointment.find({
+        doctorId: doctor._id,
+        appointmentStatus: { $exists: false },
+        status: { $in: LEGACY_ACTIVE_STATUSES },
+        date: { $gte: lowerBound, $lt: upperBound }
+    }).select('time date').lean();
+
+    // Compute legacyCount per date using buildLegacyDayFrame partitioning
+    const legacyCountPerDate = dateKeys.map(dateKey => {
+        const { start, end } = buildLegacyDayFrame(dateKey);
+        return legacyDocs.filter(row => row.date && row.date >= start && row.date < end).length;
+    });
+
+    // Add legacy times to occupiedPerDate using per-date buildLegacyDayFrame partitioning
+    legacyDocs.forEach(row => {
+        if (!row.time || !row.date) return;
+        dateKeys.forEach((dateKey, i) => {
+            const { start: legacyStart, end: legacyEnd } = buildLegacyDayFrame(dateKey);
+            if (row.date >= legacyStart && row.date < legacyEnd) {
+                occupiedPerDate[dateKey].add(row.time);
+            }
+        });
+    });
+
+    // === BATCH 3: DoctorDayCapacity ===
+    const capacityDocs = await DoctorDayCapacity.find({
+        doctorId: doctor._id,
+        localDateKey: { $in: dateKeys }
+    }).lean();
+
+    const capacityByDate = new Map();
+    dateKeys.forEach(key => {
+        const counter = capacityDocs.find(doc => doc.localDateKey === key) || {};
+        const storedBooked = Number.isInteger(counter.booked) ? counter.booked : 0;
+        const booked = (counter.legacyCounted === true)
+            ? storedBooked
+            : storedBooked + legacyCountPerDate[dateKeys.indexOf(key)];
+        const capacity = Number.isInteger(counter.capacity)
+            ? Math.min(counter.capacity, MAX_DAILY_CAPACITY)
+            : MAX_DAILY_CAPACITY;
+        capacityByDate.set(key, {
+            booked,
+            capacity,
+            remaining: Math.max(0, capacity - booked),
+        });
+    });
+
     const days = [];
     for (let index = 0; index < range.dateKeys.length; index += 1) {
         const dateKey = range.dateKeys[index];
         const slots = generateSlotsForDateKey(doctor, dateKey);
-        const occupied = await getOccupiedTimes(doctor._id, dateKey);
-        const usage = await getDayCapacityUsage(doctor._id, dateKey);
+        const occupied = occupiedPerDate[dateKey];
+        const usage = capacityByDate.get(dateKey);
 
         const availableSlots = slots
             .filter((slot) => !occupied.has(slot.time))
