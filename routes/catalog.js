@@ -439,6 +439,25 @@ router.get('/doctor_info/specializations', async (req, res) => {
     }
 });
 
+/** GET /doctor_info/locations - distinct approved-doctor locations. */
+router.get('/doctor_info/locations', async (req, res) => {
+    try {
+        const locations = await Doctor.distinct('location', publicDoctorFilter());
+        const validLocations = locations
+            .filter(
+                (value) =>
+                    typeof value === 'string' && value.trim() !== ''
+            )
+            .map((value) => value.trim())
+            .sort((a, b) => a.localeCompare(b));
+        console.log(`Fetched ${validLocations.length} unique locations`);
+        return res.json(validLocations);
+    } catch (err) {
+        console.error('Error fetching locations:', err);
+        return res.status(500).json({ error: 'Error fetching locations' });
+    }
+});
+
 /** GET /doctor_info - paginated directory with filters. */
 router.get('/doctor_info', paginationValidation, handleValidation, async (req, res) => {
     try {
@@ -449,6 +468,7 @@ router.get('/doctor_info', paginationValidation, handleValidation, async (req, r
             minRating = 0,
             specializations = '',
             availability = '',
+            location = '',
             sort = '',
             page = 1,
             limit = 6,
@@ -461,6 +481,16 @@ router.get('/doctor_info', paginationValidation, handleValidation, async (req, r
         }
         if (minRating) query.rating = { $gte: Number(minRating) };
         if (specializations) query.specializations = { $regex: specializations, $options: 'i' };
+        // The LOCATION filter. Anchored, case-insensitive exact match. The
+        // supplied value is escaped first so regex metacharacters are treated
+        // as literals and never as patterns.
+        const trimmedLocation = (location || '').trim();
+        if (trimmedLocation) {
+            query.location = {
+                $regex: `^${escapeRegExp(trimmedLocation)}$`,
+                $options: 'i',
+            };
+        }
 
         // The AVAILABILITY filter.
         //

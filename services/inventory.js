@@ -540,7 +540,7 @@ const waitForManualStockOperation = async (actorId, idempotencyKey) => {
         const audit = await findManualStockOperation(actorId, idempotencyKey);
         if (audit) return audit;
         // eslint-disable-next-line no-await-in-loop
-        await new Promise((resolve) => { setTimeout(resolve, 50); });
+        await new Promise((resolve) => { setTimeout(resolve, 500); });
     }
     return null;
 };

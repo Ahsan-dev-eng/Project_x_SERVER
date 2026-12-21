@@ -47,10 +47,35 @@ const handleValidation = (req, res, next) => {
     });
 };
 
+/**
+ * The order sort directions GET /orders accepts.
+ *
+ * The frontend sends `sort=order_date.desc` for newest-first ordering. The
+ * allowlist prevents arbitrary MongoDB field names or expressions from being
+ * interpolated into a query.
+ */
+const ORDER_DATE_SORTS = ['order_date.asc', 'order_date.desc'];
+
+/**
+ * Resolves the MongoDB sort specification for GET /orders.
+ *
+ * @param {string|undefined} sort the raw `sort` query parameter
+ * @returns {{order_date: 1|-1, _id: 1|-1}} the sort specification
+ */
+const resolveOrderSort = (sort) => {
+    if (sort === 'order_date.asc') return { order_date: 1, _id: 1 };
+    // Default: newest first, with _id as a stable tie-breaker.
+    return { order_date: -1, _id: -1 };
+};
+
 /** Shared pagination query parameters. */
 const paginationValidation = [
     query('page').optional().isInt({ min: 1 }).withMessage('page must be a positive integer').toInt(),
     query('limit').optional().isInt({ min: 1, max: 100 }).withMessage('limit must be between 1 and 100').toInt(),
+    query('sort')
+        .optional({ values: 'falsy' })
+        .isIn(ORDER_DATE_SORTS)
+        .withMessage(`sort must be one of: ${ORDER_DATE_SORTS.join(', ')}`),
 ];
 
 const loginValidation = [
@@ -788,6 +813,8 @@ module.exports = {
     isValidObjectId,
     sanitizeEmail,
     paginationValidation,
+    ORDER_DATE_SORTS,
+    resolveOrderSort,
     loginValidation,
     userCreateValidation,
     makeAdminValidation,

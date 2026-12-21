@@ -283,5 +283,173 @@ describe('Phase 5.5A - Admin inventory APIs', () => {
         expect(invalidLimit.status).toBe(400);
         expect(invalidMedicine.status).toBe(400);
     });
+
+    test('unknown commit result that eventually resolves to existing audit record returns original result', async () => {
+        const admin = await createAdmin('inventory-resolve-admin@example.com');
+        const medicine = await createMedicine({ onHand: 5, reservedStock: 0 });
+        const originalStartSession = mongoose.connection.startSession.bind(mongoose.connection);
+        const originalInsertMany = jest.spyOn(InventoryAuditLog, 'insertMany');
+        let commitCalls = 0;
+
+        jest.spyOn(mongoose.connection, 'startSession').mockImplementation(async () => {
+            const session = await originalStartSession();
+            const originalCommit = session.commitTransaction.bind(session);
+            session.commitTransaction = async () => {
+                commitCalls += 1;
+                if (commitCalls <= 3) {
+                    const error = new Error('simulated unknown commit result');
+                    error.code = 251;
+                    error.errorLabels = ['UnknownTransactionCommitResult'];
+                    throw error;
+                }
+                return originalCommit();
+            };
+            return session;
+        });
+
+        const response = await asUser(app, admin.token)
+            .patch(stockUrl(medicine))
+            .send({ operation: 'adjust', delta: 3, reason: 'Commit resolve test' });
+
+        expect(response.status).toBe(200);
+        expect(commitCalls).toBe(4);
+        expect(originalInsertMany).toHaveBeenCalledTimes(1);
+        expect((await Medicine.findById(medicine._id).lean()).onHand).toBe(8);
+        expect((await Medicine.findById(medicine._id).lean()).reservedStock).toBe(0);
+        expect(await InventoryAuditLog.countDocuments({ medicineId: medicine._id })).toBe(1);
+    });
+
+    test('stock mutation is not applied twice after ambiguous commit', async () => {
+        const admin = await createAdmin('inventory-double-apply-admin@example.com');
+        const medicine = await createMedicine({ onHand: 10, reservedStock: 0 });
+
+        const originalStartSession = mongoose.connection.startSession.bind(mongoose.connection);
+        jest.spyOn(mongoose.connection, 'startSession').mockImplementation(async () => {
+            const session = await originalStartSession();
+            const originalCommit = session.commitTransaction.bind(session);
+            let attempt = 0;
+            session.commitTransaction = async () => {
+                attempt += 1;
+                if (attempt <= 4) {
+                    const error = new Error('simulated unknown commit result');
+                    error.code = 251;
+                    error.errorLabels = ['UnknownTransactionCommitResult'];
+                    throw error;
+                }
+                return originalCommit();
+            };
+            return session;
+        });
+
+        const response = await asUser(app, admin.token)
+            .patch(stockUrl(medicine))
+            .send({ operation: 'adjust', delta: 5, reason: 'Double apply test' });
+
+        expect(response.status).toBe(503);
+        expect((await Medicine.findById(medicine._id).lean()).onHand).toBe(10);
+        expect((await Medicine.findById(medicine._id).lean()).reservedStock).toBe(0);
+        expect(await InventoryAuditLog.countDocuments({ medicineId: medicine._id })).toBe(0);
+    });
+
+    test('unresolved unknown commit result still returns the expected 503', async () => {
+        const admin = await createAdmin('inventory-503-admin@example.com');
+        const medicine = await createMedicine({ onHand: 7, reservedStock: 0 });
+
+        const originalStartSession = mongoose.connection.startSession.bind(mongoose.connection);
+        jest.spyOn(mongoose.connection, 'startSession').mockImplementation(async () => {
+            const session = await originalStartSession();
+            const originalCommit = session.commitTransaction.bind(session);
+            session.commitTransaction = async () => {
+                const error = new Error('simulated unknown commit result');
+                error.code = 251;
+                error.errorLabels = ['UnknownTransactionCommitResult'];
+                throw error;
+            };
+            return session;
+        });
+
+        const response = await asUser(app, admin.token)
+            .patch(stockUrl(medicine))
+            .send({ operation: 'adjust', delta: 2, reason: 'Unresolved test' });
+
+        expect(response.status).toBe(503);
+        expect(response.body.code).toBe('commit-unknown');
+        expect((await Medicine.findById(medicine._id).lean()).onHand).toBe(7);
+        expect((await Medicine.findById(medicine._id).lean()).reservedStock).toBe(0);
+        expect(await InventoryAuditLog.countDocuments({ medicineId: medicine._id })).toBe(0);
+    });
+
+    test('subsequent retry with same idempotency key safely resolves if audit becomes available', async () => {
+        const admin = await createAdmin('inventory-retry-admin@example.com');
+        const medicine = await createMedicine({ onHand: 4, reservedStock: 0 });
+
+        const originalStartSession = mongoose.connection.startSession.bind(mongoose.connection);
+        const originalInsertMany = jest.spyOn(InventoryAuditLog, 'insertMany');
+        let commitCalls = 0;
+
+        jest.spyOn(mongoose.connection, 'startSession').mockImplementation(async () => {
+            const session = await originalStartSession();
+            const originalCommit = session.commitTransaction.bind(session);
+            session.commitTransaction = async () => {
+                commitCalls += 1;
+                if (commitCalls <= 4) {
+                    const error = new Error('simulated unknown commit result');
+                    error.code = 251;
+                    error.errorLabels = ['UnknownTransactionCommitResult'];
+                    throw error;
+                }
+                return originalCommit();
+            };
+            return session;
+        });
+
+        let response = await asUser(app, admin.token)
+            .patch(stockUrl(medicine))
+            .send({ operation: 'adjust', delta: 2, reason: 'Retry test step 1' });
+
+        expect(response.status).toBe(503);
+        expect(commitCalls).toBe(4);
+        expect(originalInsertMany).not.toHaveBeenCalled();
+
+        response = await asUser(app, admin.token)
+            .patch(stockUrl(medicine))
+            .send({ operation: 'adjust', delta: 2, reason: 'Retry test step 2' });
+
+        expect(response.status).toBe(200);
+        expect((await Medicine.findById(medicine._id).lean()).onHand).toBe(6);
+        expect((await Medicine.findById(medicine._id).lean()).reservedStock).toBe(0);
+        expect(originalInsertMany).toHaveBeenCalledTimes(1);
+        expect(await InventoryAuditLog.countDocuments({ medicineId: medicine._id })).toBe(1);
+    });
+
+    test('existing payload fingerprint and idempotency conflict protections remain intact', async () => {
+        const admin = await createAdmin('inventory-fp-admin@example.com');
+        const medicine = await createMedicine({ onHand: 8, reservedStock: 0 });
+
+        const firstResponse = await asUser(app, admin.token)
+            .patch(stockUrl(medicine))
+            .send({ operation: 'adjust', delta: 3, reason: 'First adjustment' });
+
+        expect(firstResponse.status).toBe(200);
+        expect((await Medicine.findById(medicine._id).lean()).onHand).toBe(11);
+
+        const secondResponse = await asUser(app, admin.token)
+            .patch(stockUrl(medicine))
+            .send({ operation: 'adjust', delta: 5, reason: 'Different delta, same key' });
+
+        expect(secondResponse.status).toBe(409);
+        expect(secondResponse.body.code).toBe('stock/idempotency-conflict');
+
+        expect((await Medicine.findById(medicine._id).lean()).onHand).toBe(11);
+
+        const thirdResponse = await asUser(app, admin.token)
+            .patch(stockUrl(medicine))
+            .send({ operation: 'adjust', delta: 3, reason: 'Same as first, same key' });
+
+        expect(thirdResponse.status).toBe(200);
+        expect((await Medicine.findById(medicine._id).lean()).onHand).toBe(11);
+
+        expect(await InventoryAuditLog.countDocuments({ medicineId: medicine._id })).toBe(2);
+    });
 });
 

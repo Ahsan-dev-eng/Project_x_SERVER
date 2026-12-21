@@ -956,6 +956,7 @@ describe('Phase 5 - COD reservation release', () => {
         const created = await asUser(app, token).post('/orders').send(orderBody(user.email));
 
         await asUser(app, admin.token)
+
             .put(`/orders/${created.body.orderId}`).send({ fulfillmentStatus: 'confirmed' });
         await asUser(app, admin.token)
             .put(`/orders/${created.body.orderId}`).send({ fulfillmentStatus: 'shipped' });
@@ -1008,6 +1009,99 @@ describe('Phase 5 - COD reservation release', () => {
         const unchanged = await Medicine.findById(medicine._id).lean();
         expect(unchanged.onHand).toBe(23);
         expect(unchanged.reservedStock).toBe(2);
+    });
+});
+
+describe('Phase 5 - admin order sorting (newest first)', () => {
+    const placeOrder = async (token, email, createdAt, medicine, quantity = 1) => {
+        await addToCart(token, medicine, quantity);
+        const response = await asUser(app, token).post('/orders').send(orderBody(email));
+        expect(response.status).toBe(201);
+        const order = await Order.findById(response.body.orderId).lean();
+        await Order.updateOne({ _id: order._id }, { $set: { order_date: createdAt } });
+        return Order.findById(order._id).lean();
+    };
+
+    const getAdminOrders = async (adminToken, sort, page, limit) => {
+        const url = `/orders?sort=${encodeURIComponent(sort)}&page=${page}&limit=${limit}`;
+        return asUser(app, adminToken).get(url);
+    };
+
+    test('newest orders appear first by default', async () => {
+        const { user, token } = await createPatient();
+        const admin = await createAdmin();
+        const medicine = await createMedicine({ onHand: 100 });
+
+        const oldOrder = await placeOrder(token, user.email, new Date('2026-01-01T00:00:00.000Z'), medicine);
+        const newOrder = await placeOrder(token, user.email, new Date('2026-06-01T00:00:00.000Z'), medicine);
+        const midOrder = await placeOrder(token, user.email, new Date('2026-03-01T00:00:00.000Z'), medicine);
+
+        const response = await getAdminOrders(admin.token, 'order_date.desc', 1, 10);
+        expect(response.status).toBe(200);
+        const orderIds = response.body.orders.map((o) => o._id);
+        expect(orderIds.indexOf(String(newOrder._id))).toBeLessThan(orderIds.indexOf(String(midOrder._id)));
+        expect(orderIds.indexOf(String(midOrder._id))).toBeLessThan(orderIds.indexOf(String(oldOrder._id)));
+    });
+
+    test('sorting happens before pagination across all pages', async () => {
+        const { user, token } = await createPatient();
+        const admin = await createAdmin();
+        const medicine = await createMedicine({ onHand: 100 });
+
+        const orderIds = [];
+        const dates = [
+            '2026-01-01', '2026-01-02', '2026-01-03', '2026-01-04',
+            '2026-01-05', '2026-01-06', '2026-01-07', '2026-01-08',
+            '2026-01-09', '2026-01-10', '2026-01-11', '2026-01-12',
+        ];
+        for (let i = 0; i < dates.length; i += 1) {
+            const order = await placeOrder(token, user.email, new Date(`${dates[i]}T00:00:00.000Z`), medicine);
+            orderIds.push(order._id.toString());
+        }
+
+        const page1 = await getAdminOrders(admin.token, 'order_date.desc', 1, 10);
+        expect(page1.status).toBe(200);
+        expect(page1.body.orders).toHaveLength(10);
+        expect(String(page1.body.orders[0]._id)).toBe(orderIds[11].toString());
+        expect(String(page1.body.orders[9]._id)).toBe(orderIds[2].toString());
+
+        const page2 = await getAdminOrders(admin.token, 'order_date.desc', 2, 10);
+        expect(page2.status).toBe(200);
+        expect(page2.body.orders).toHaveLength(2);
+        expect(String(page2.body.orders[0]._id)).toBe(orderIds[1].toString());
+        expect(String(page2.body.orders[1]._id)).toBe(orderIds[0].toString());
+    });
+
+    test('requests without sort default to newest first', async () => {
+        const { user, token } = await createPatient();
+        const admin = await createAdmin();
+        const medicine = await createMedicine({ onHand: 100 });
+
+        const oldOrder = await placeOrder(token, user.email, new Date('2026-01-01T00:00:00.000Z'), medicine);
+        const newOrder = await placeOrder(token, user.email, new Date('2026-06-01T00:00:00.000Z'), medicine);
+
+        const response = await asUser(app, admin.token)
+            .get('/orders?page=1&limit=10');
+        expect(response.status).toBe(200);
+        const orderIds = response.body.orders.map((o) => o._id);
+        expect(orderIds.indexOf(String(newOrder._id))).toBeLessThan(orderIds.indexOf(String(oldOrder._id)));
+    });
+
+    test('invalid sort value is safely rejected with 400', async () => {
+        const admin = await createAdmin();
+
+        const response = await asUser(app, admin.token)
+            .get('/orders?sort=created_at.desc');
+        expect(response.status).toBe(400);
+        expect(response.body.error).toMatch(/sort must be one of/);
+    });
+
+    test('unsupported sort field does not leak arbitrary MongoDB queries', async () => {
+        const admin = await createAdmin();
+
+        const response = await asUser(app, admin.token)
+            .get('/orders?sort=_id:-1');
+        expect(response.status).toBe(400);
     });
 });
 

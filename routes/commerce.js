@@ -8,6 +8,7 @@ const { orderLimiter, paymentLimiter, writeLimiter } = require('../middleware/ra
 const {
     handleValidation,
     paginationValidation,
+    resolveOrderSort,
     orderCreateValidation,
     orderStatusValidation,
     orderIdParamValidation,
@@ -320,9 +321,11 @@ router.post(
 /** GET /orders - every order. Admin only. */
 router.get('/orders', requireAdmin, paginationValidation, handleValidation, async (req, res) => {
     try {
-        const { page = 1, limit = 10 } = req.query;
+        const { page = 1, limit = 10, sort } = req.query;
         const skip = (Number(page) - 1) * Number(limit);
+        const sortSpec = resolveOrderSort(sort);
         const orders = await Order.find()
+            .sort(sortSpec)
             .skip(skip)
             .limit(Number(limit))
             .lean();

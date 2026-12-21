@@ -921,9 +921,152 @@ describe('Public doctor API - availability', () => {
     });
 });
 
+describe('Public doctor API - location filter', () => {
+    const createDoctorWithLocation = async (overrides = {}) => {
+        const doctor = await createDoctor({
+            email: `doc-loc-${Date.now()}-${Math.random().toString(36).slice(2)}@example.com`,
+            ...overrides,
+        });
+        return doctor;
+    };
+
+    test('GET /doctor_info/locations returns distinct approved-doctor locations', async () => {
+        await createDoctorWithLocation({ name: 'Dr One', location: 'Dhaka' });
+        await createDoctorWithLocation({ name: 'Dr Two', location: 'Chattogram' });
+        await createDoctorWithLocation({ name: 'Dr Three', location: 'Dhaka' });
+
+        const response = await anon(app).get('/doctor_info/locations');
+        expect(response.status).toBe(200);
+        expect(Array.isArray(response.body)).toBe(true);
+        expect(response.body).toContain('Chattogram');
+        expect(response.body).toContain('Dhaka');
+        expect(response.body.length).toBe(2);
+    });
+
+    test('GET /doctor_info/locations excludes missing, null, empty and whitespace-only locations', async () => {
+        await createDoctorWithLocation({ name: 'Dr With Location', location: 'Dhaka' });
+        await createDoctorWithLocation({ name: 'Dr Missing Location' });
+        await Doctor.updateOne(
+            { _id: (await createDoctorWithLocation({ name: 'Dr Null Location' })).profile._id },
+            { $set: { location: null } }
+        );
+        await Doctor.updateOne(
+            { _id: (await createDoctorWithLocation({ name: 'Dr Empty Location' })).profile._id },
+            { $set: { location: '' } }
+        );
+        await Doctor.updateOne(
+            { _id: (await createDoctorWithLocation({ name: 'Dr Whitespace Location' })).profile._id },
+            { $set: { location: '   ' } }
+        );
+
+        const response = await anon(app).get('/doctor_info/locations');
+        expect(response.status).toBe(200);
+        expect(response.body).toEqual(['Dhaka']);
+    });
+
+    test('GET /doctor_info/locations trims and sorts locations alphabetically', async () => {
+        await createDoctorWithLocation({ name: 'Dr Z', location: '  Dhaka  ' });
+        await createDoctorWithLocation({ name: 'Dr A', location: '  Chattogram  ' });
+        await createDoctorWithLocation({ name: 'Dr M', location: '  Bogra  ' });
+
+        const response = await anon(app).get('/doctor_info/locations');
+        expect(response.status).toBe(200);
+        expect(response.body).toEqual(['Bogra', 'Chattogram', 'Dhaka']);
+    });
+
+    test('GET /doctor_info/locations excludes unapproved doctors', async () => {
+        await createDoctorWithLocation({ name: 'Dr Approved', location: 'Dhaka', verificationStatus: 'approved' });
+        await createDoctorWithLocation({
+            name: 'Dr Pending',
+            location: 'Chattogram',
+            verificationStatus: 'pending',
+            isSelfRegistration: true,
+        });
+
+        const response = await anon(app).get('/doctor_info/locations');
+        expect(response.status).toBe(200);
+        expect(response.body).toEqual(['Dhaka']);
+    });
 
 
 
+    test('GET /doctor_info?location= filters doctors case-insensitively', async () => {
+        const drDhaka = await createDoctorWithLocation({ name: 'Dr Dhaka', location: 'Dhaka' });
+        await createDoctorWithLocation({ name: 'Dr Chattogram', location: 'Chattogram' });
 
+        const response = await anon(app).get('/doctor_info?location=dhaka');
+        expect(response.status).toBe(200);
+        const ids = response.body.doctors.map((entry) => entry._id);
+        expect(ids).toContain(drDhaka.profile._id.toString());
+    });
 
+    test('GET /doctor_info?location= combined with specialization filter', async () => {
+        await createDoctorWithLocation({ name: 'Dr Cardiologist', location: 'Dhaka', specializations: 'Cardiology' });
+        await createDoctorWithLocation({ name: 'Dr Neurologist', location: 'Dhaka', specializations: 'Neurology' });
+        await createDoctorWithLocation({ name: 'Dr Cardiologist Other', location: 'Chattogram', specializations: 'Cardiology' });
+
+        const response = await anon(app).get('/doctor_info?location=Dhaka&specializations=Cardiology');
+        expect(response.status).toBe(200);
+        const ids = response.body.doctors.map((entry) => entry._id);
+        expect(ids.length).toBe(1);
+        const listed = response.body.doctors.find((entry) => entry.name === 'Dr Cardiologist');
+        expect(listed).toBeTruthy();
+    });
+
+    test('GET /doctor_info?location= combined with search filter', async () => {
+        await createDoctorWithLocation({ name: 'Dr Alice Smith', location: 'Dhaka' });
+        await createDoctorWithLocation({ name: 'Dr Bob Jones', location: 'Dhaka' });
+        await createDoctorWithLocation({ name: 'Dr Charlie Smith', location: 'Chattogram' });
+
+        const response = await anon(app).get('/doctor_info?location=Dhaka&search=Smith');
+        expect(response.status).toBe(200);
+        const ids = response.body.doctors.map((entry) => entry._id);
+        expect(ids.length).toBe(1);
+        expect(response.body.doctors[0].name).toBe('Dr Alice Smith');
+    });
+
+    test('GET /doctor_info?location= returns correct total and pages for pagination', async () => {
+        await createDoctorWithLocation({ name: 'Dr Loc 1', location: 'Dhaka' });
+        await createDoctorWithLocation({ name: 'Dr Loc 2', location: 'Dhaka' });
+        await createDoctorWithLocation({ name: 'Dr Loc 3', location: 'Dhaka' });
+        await createDoctorWithLocation({ name: 'Dr Other', location: 'Chattogram' });
+
+        const response = await anon(app).get('/doctor_info?location=Dhaka&page=1&limit=2');
+        expect(response.status).toBe(200);
+        expect(response.body.total).toBe(3);
+        expect(response.body.pages).toBe(2);
+        expect(response.body.page).toBe(1);
+        expect(response.body.doctors.length).toBe(2);
+    });
+
+    test('GET /doctor_info without location parameter remains unchanged', async () => {
+        await createDoctorWithLocation({ name: 'Dr One', location: 'Dhaka' });
+        await createDoctorWithLocation({ name: 'Dr Two', location: 'Chattogram' });
+
+        const response = await anon(app).get('/doctor_info');
+        expect(response.status).toBe(200);
+        expect(response.body.doctors.length).toBe(2);
+    });
+
+    test('GET /doctor_info?location= with no matching doctors returns empty results', async () => {
+        await createDoctorWithLocation({ name: 'Dr One', location: 'Dhaka' });
+
+        const response = await anon(app).get('/doctor_info?location=Nowhere');
+        expect(response.status).toBe(200);
+        expect(response.body.total).toBe(0);
+        expect(response.body.pages).toBe(0);
+        expect(response.body.doctors).toEqual([]);
+    });
+
+    test('GET /doctor_info?location= with regex-special characters is treated literally', async () => {
+        await createDoctorWithLocation({ name: 'Dr Plus', location: 'C++ City' });
+        await createDoctorWithLocation({ name: 'Dr Dot', location: 'New.York' });
+
+        const response = await anon(app).get('/doctor_info?location=C++ City');
+        expect(response.status).toBe(200);
+        const ids = response.body.doctors.map((entry) => entry._id);
+        expect(ids.length).toBe(1);
+        expect(response.body.doctors[0].name).toBe('Dr Plus');
+    });
+});
 
