@@ -45,6 +45,23 @@ const { releaseCapacityUnit } = require('../services/appointmentCapacity');
 const appointmentPayload = (appointment) => ({
     _id: appointment._id,
     doctorId: appointment.doctorId,
+    // The doctor's public display name. It is null when the doctor record
+    // cannot be found, so legacy or orphaned appointments keep a valid
+    // response instead of breaking. No other doctor profile field is
+    // exposed here.
+    doctorName: (() => {
+        const doctor = appointment.doctorId;
+        // The admin list resolves doctor names without populating, so a
+        // pre-resolved name takes precedence and `doctorId` stays a plain
+        // reference in the response.
+        if (appointment.doctorName !== undefined) {
+            return appointment.doctorName || null;
+        }
+        // A populated doctor record carries its public name only.
+        return (doctor && typeof doctor === 'object' && doctor.name !== undefined)
+            ? doctor.name || null
+            : null;
+    })(),
     userEmail: appointment.userEmail || '',
     // The canonical instant of the slot start.
     date: appointment.date || null,

@@ -1,7 +1,14 @@
 const express = require('express');
 const mongoose = require('mongoose');
 
-const { Appointment, Doctor, publicDoctorFilter } = require('../models');
+const {
+    Appointment,
+    Doctor,
+    User,
+    publicDoctorFilter,
+    normalizeEmail,
+    emailPattern,
+} = require('../models');
 const { requireAuth, requirePatient, requireAdmin, requireOwnerOrAdmin, requireDoctor } = require('../middleware/auth');
 const { bookingLimiter, writeLimiter } = require('../middleware/rateLimiter');
 const {
@@ -21,6 +28,90 @@ const {
     downloadAppointmentInvoice,
     retryAppointmentInvoice,
 } = require('../controllers/appointments');
+
+/**
+ * The start of a calendar day in server local time (00:00:00.000).
+ *
+ * The backend clock is the source of truth for day boundaries, using the
+ * same convention as the doctor dashboard (`startOfLocalDay` in
+ * `controllers/doctorDashboard.js`), so "today" means the same thing in
+ * both places.
+ */
+const startOfLocalDay = (reference) => {
+    const start = new Date(reference);
+    start.setHours(0, 0, 0, 0);
+    return start;
+};
+
+/**
+ * The rolling "last 7 days including today" window, measured in server
+ * local time.
+ *
+ * Appointment documents have no stored `createdAt` column, so the creation
+ * instant is taken from the ObjectId embedded in `_id` (its first 4 bytes
+ * are the generation timestamp in seconds). The resulting `_id` range
+ * query is served by the collection's existing `_id_` index - no extra
+ * index is required.
+ */
+const lastSevenDaysWindow = () => {
+    const now = new Date();
+    const windowStart = startOfLocalDay(Date.now() - 6 * 24 * 60 * 60 * 1000);
+    const windowEnd = startOfLocalDay(Date.now() + 24 * 60 * 60 * 1000);
+    const ObjectId = mongoose.Types.ObjectId;
+    return {
+        windowStart,
+        windowEnd,
+        // `createFromTime` zeroes the non-timestamp bytes, so every real
+        // ObjectId generated at the boundary second sorts inside the window.
+        startObjectId: ObjectId.createFromTime(Math.floor(windowStart.getTime() / 1000)),
+        endObjectId: ObjectId.createFromTime(Math.floor(windowEnd.getTime() / 1000)),
+    };
+};
+
+/**
+ * Resolves the patient display name behind an appointment's `userEmail`.
+ *
+ * The lookup is bounded to the addresses on the current page (exactly one
+ * additional query no matter how long the page is), case-insensitive, and
+ * ambiguity safe: a missing or shared address resolves to no patient
+ * details. Only the display name is returned - never the account role, the
+ * Firebase uid or any health record.
+ */
+const resolvePatientNames = async (emails) => {
+    const resolved = new Map();
+    const wanted = [];
+    (emails || []).forEach((email) => {
+        const key = normalizeEmail(email);
+        if (key && !wanted.includes(key)) wanted.push(key);
+    });
+    if (!wanted.length) return resolved;
+
+    const patterns = wanted
+        .map((email) => emailPattern(email))
+        .filter(Boolean)
+        // `$or` takes a list of query objects, so every pattern has to be
+        // wrapped in `{ email: ... }`.
+        .map((pattern) => ({ email: pattern }));
+    if (!patterns.length) return resolved;
+
+    const users = await User.find({ $or: patterns }).select('name email').lean();
+    const grouped = new Map();
+    users.forEach((user) => {
+        const key = normalizeEmail(user.email);
+        if (!key) return;
+        if (!grouped.has(key)) grouped.set(key, []);
+        grouped.get(key).push(user);
+    });
+
+    grouped.forEach((matches, key) => {
+        // Zero matches means "no profile" and more than one means
+        // "ambiguous identity". Both resolve to no patient details.
+        if (matches.length !== 1) return;
+        resolved.set(key, { name: matches[0].name || '', email: matches[0].email || '' });
+    });
+
+    return resolved;
+};
 
 const router = express.Router();
 
@@ -113,6 +204,9 @@ router.post(
     retryAppointmentInvoice
 );
 
+/** The maximum number of recent bookings returned by `last7Days.bookings`. */
+const LAST_7_DAYS_BOOKINGS_LIMIT = 20;
+
 /** GET /appointments - every appointment. Admin only. */
 router.get('/appointments', requireAdmin, paginationValidation, handleValidation, async (req, res) => {
     try {
@@ -122,11 +216,83 @@ router.get('/appointments', requireAdmin, paginationValidation, handleValidation
             .skip(skip)
             .limit(Number(limit))
             .lean();
-        const total = await Appointment.countDocuments();
+
+        const { windowStart, windowEnd, startObjectId, endObjectId } = lastSevenDaysWindow();
+
+        // The main page total and the Last 7 Days total count are both
+        // all-matching counts, so they run in parallel with the page fetch.
+        const [total, last7DaysCount] = await Promise.all([
+            Appointment.countDocuments(),
+            Appointment.countDocuments({
+                _id: { $gte: startObjectId, $lt: endObjectId },
+            }),
+        ]);
+
+        // Recent bookings are fetched INDEPENDENTLY of the main appointment
+        // query: they are not affected by the table's page, limit, search
+        // filters or sorting. They are returned newest-first (by ObjectId
+        // creation timestamp) and bounded so the response stays small.
+        const bookingsDocs = await Appointment.find({
+            _id: { $gte: startObjectId, $lt: endObjectId },
+        })
+            .sort({ _id: -1 })
+            .limit(LAST_7_DAYS_BOOKINGS_LIMIT)
+            .lean();
+
+        // Resolve doctor and patient names for the bookings list only, in
+        // bounded extra queries independent of the main page.
+        const bookingDoctorIds = [
+            ...new Set(
+                bookingsDocs
+                    .map((item) => item.doctorId)
+                    .filter((id) => id && mongoose.Types.ObjectId.isValid(id)),
+            ),
+        ];
+        const [bookingDoctors, bookingPatientNames] = await Promise.all([
+            Doctor.find({ _id: { $in: bookingDoctorIds } }).select('name').lean(),
+            resolvePatientNames(bookingsDocs.map((item) => item.userEmail)),
+        ]);
+        const bookingDoctorNames = new Map(
+            bookingDoctors.map((doctor) => [doctor._id.toString(), doctor.name || null]),
+        );
+
+        const bookings = bookingsDocs.map((item) => ({
+            id: item._id,
+            patientName: (bookingPatientNames.get(normalizeEmail(item.userEmail)) || {})
+                .name || null,
+            doctorName: bookingDoctorNames.get(String(item.doctorId)) || null,
+            createdAt: item._id.getTimestamp(),
+            scheduledDate: item.date || null,
+            paymentStatus: item.paymentStatus || null,
+            appointmentStatus: item.appointmentStatus || null,
+        }));
+
+        // Resolve doctor and patient names for the main page appointments.
+        const doctorIds = [
+            ...new Set(
+                appointments
+                    .map((item) => item.doctorId)
+                    .filter((id) => id && mongoose.Types.ObjectId.isValid(id)),
+            ),
+        ];
+        const [doctors, patientNames] = await Promise.all([
+            Doctor.find({ _id: { $in: doctorIds } }).select('name').lean(),
+            resolvePatientNames(appointments.map((item) => item.userEmail)),
+        ]);
+        const doctorNames = new Map(
+            doctors.map((doctor) => [doctor._id.toString(), doctor.name || null]),
+        );
+
         return res.json({
-            appointments,
+            appointments: appointments.map((item) =>
+                appointmentPayload({ ...item, doctorName: doctorNames.get(String(item.doctorId)) || null }),
+            ),
             total,
             pages: Math.ceil(total / Number(limit)),
+            last7Days: {
+                count: last7DaysCount,
+                bookings,
+            },
         });
     } catch (err) {
         console.error('Error fetching appointments:', err);
